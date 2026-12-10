@@ -1,0 +1,121 @@
+import type {
+  AgentEvent,
+  ChatMessage,
+  Info,
+  LocalModel,
+  Mode,
+  ModelInfo,
+  RuntimeStatus,
+  Session,
+  TreeNode,
+} from "./types.js";
+
+async function json<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    headers: { "content-type": "application/json" },
+    ...init,
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(text || `${res.status} ${res.statusText}`);
+  }
+  return (await res.json()) as T;
+}
+
+export const api = {
+  info: () => json<Info>("/api/info"),
+  models: () =>
+    json<{ models: ModelInfo[]; local: LocalModel[]; runtime: RuntimeStatus }>(
+      "/api/models",
+    ),
+  sessions: () => json<{ sessions: Session[] }>("/api/sessions"),
+  createSession: (model: string, mode: Mode) =>
+    json<{ session: Session }>("/api/sessions", {
+      method: "POST",
+      body: JSON.stringify({ model, mode }),
+    }),
+  getSession: (id: string) =>
+    json<{ session: Session; messages: ChatMessage[] }>(`/api/sessions/${id}`),
+  patchSession: (id: string, patch: Partial<Pick<Session, "title" | "model" | "mode">>) =>
+    json<{ session: Session }>(`/api/sessions/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  deleteSession: (id: string) =>
+    json<{ ok: boolean }>(`/api/sessions/${id}`, { method: "DELETE" }),
+  workspace: () => json<{ root: string; entries: TreeNode[] }>("/api/workspace"),
+  downloadModel: (id: string) =>
+    json<{ started: boolean }>(`/api/models/${id}/download`, { method: "POST" }),
+  loadModel: (id: string) =>
+    json<{ started: boolean }>(`/api/models/${id}/load`, { method: "POST" }),
+  unloadModel: () => json<{ ok: boolean }>("/api/models/unload", { method: "POST" }),
+  deleteModel: (id: string) =>
+    json<{ ok: boolean }>(`/api/models/${id}`, { method: "DELETE" }),
+  customModel: (repo: string) =>
+    json<{ model: LocalModel }>("/api/models/custom", {
+      method: "POST",
+      body: JSON.stringify({ repo }),
+    }),
+  installBinary: () =>
+    json<{ started: boolean }>("/api/models/binary/install", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  approve: (runId: string, approvalId: string, approved: boolean) =>
+    json<{ ok: boolean }>(`/api/runs/${runId}/approve`, {
+      method: "POST",
+      body: JSON.stringify({ approvalId, approved }),
+    }),
+  cancel: (runId: string) =>
+    json<{ ok: boolean }>(`/api/runs/${runId}/cancel`, { method: "POST" }),
+  patchConfig: (patch: {
+    workspace?: string;
+    autoApprove?: boolean;
+    defaultModel?: string;
+    systemExtra?: string;
+  }) =>
+    json<{ config: unknown }>("/api/config", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+};
+
+export async function streamChat(
+  sessionId: string,
+  body: { text: string; model?: string; mode?: Mode },
+  onEvent: (event: AgentEvent) => void,
+): Promise<void> {
+  const res = await fetch(`/api/sessions/${sessionId}/chat`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok || !res.body) {
+    throw new Error((await res.text().catch(() => "")) || `HTTP ${res.status}`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    let idx: number;
+    while ((idx = buffer.indexOf("\n\n")) >= 0) {
+      const frame = buffer.slice(0, idx);
+      buffer = buffer.slice(idx + 2);
+      const line = frame.split("\n").find((l) => l.startsWith("data:"));
+      if (!line) continue;
+      const data = line.slice(5).trim();
+      if (!data) continue;
+      try {
+        onEvent(JSON.parse(data) as AgentEvent);
+      } catch {
+        // ignore malformed frames
+      }
+    }
+  }
+}

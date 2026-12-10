@@ -1,0 +1,105 @@
+export type Mode = "plan" | "build";
+
+export interface Session {
+  id: string;
+  title: string;
+  model: string;
+  mode: Mode;
+  created: string;
+  updated: string;
+}
+
+export interface ToolCall {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+export type ChatMessage =
+  | { role: "user"; text: string }
+  | { role: "assistant"; text?: string; toolCalls?: ToolCall[] }
+  | {
+      role: "tool";
+      results: { id: string; name: string; content: string; isError?: boolean }[];
+    };
+
+export type AgentEvent =
+  | { type: "run_start"; runId: string }
+  | { type: "text"; delta: string }
+  | { type: "assistant"; text?: string; toolCalls?: ToolCall[] }
+  | { type: "tool_start"; call: ToolCall; title: string }
+  | {
+      type: "tool_end";
+      call: ToolCall;
+      content: string;
+      isError?: boolean;
+      data?: { path?: string; before?: string; after?: string } & Record<string, unknown>;
+    }
+  | { type: "approval"; approvalId: string; call: ToolCall; title: string }
+  | { type: "error"; message: string }
+  | { type: "done" };
+
+export interface ModelInfo {
+  ref: string;
+  provider: string;
+  model: string;
+  label: string;
+  local?: boolean;
+}
+
+export interface LocalModel {
+  id: string;
+  label: string;
+  repo: string;
+  file: string;
+  context: number;
+  sizeBytes?: number;
+  downloaded?: boolean;
+  progress?: number;
+  error?: string;
+}
+
+export interface RuntimeStatus {
+  state: "idle" | "loading" | "ready" | "error";
+  modelId?: string;
+  port?: number;
+  baseURL?: string;
+  error?: string;
+  log: string[];
+}
+
+export type RuntimeEvent =
+  | { type: "status"; status: RuntimeStatus }
+  | { type: "model"; model: LocalModel }
+  | { type: "log"; line: string };
+
+export interface Info {
+  name: string;
+  version: string;
+  workspace: string;
+  defaultModel: string;
+  autoApprove: boolean;
+  runtime: RuntimeStatus;
+  binary: string | null;
+}
+
+export interface TreeNode {
+  name: string;
+  path: string;
+  type: "dir" | "file";
+  children?: TreeNode[];
+}
+
+export type Item =
+  | { kind: "user"; text: string }
+  | { kind: "assistant"; text: string }
+  | {
+      kind: "tool";
+      call: ToolCall;
+      title: string;
+      content?: string;
+      isError?: boolean;
+      data?: Record<string, unknown>;
+      status: "running" | "done";
+    }
+  | { kind: "error"; message: string };

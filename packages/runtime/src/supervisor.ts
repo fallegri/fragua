@@ -1,0 +1,225 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
+import net from "node:net";
+import path from "node:path";
+import { modelFile } from "./store.js";
+import type { LocalModel, RuntimeStatus } from "./types.js";
+
+export interface SupervisorOptions {
+  home: string;
+  binaryPath?: string;
+  port?: number;
+  ngl?: number;
+  context?: number;
+  onLog?: (line: string) => void;
+}
+
+export class LlamaSupervisor {
+  status: RuntimeStatus = { state: "idle", log: [] };
+  private child?: ChildProcess;
+
+  constructor(private readonly opts: SupervisorOptions) {}
+
+  get running(): boolean {
+    return this.status.state === "ready" || this.status.state === "loading";
+  }
+
+  resolveBinary(): string | undefined {
+    const explicit = this.opts.binaryPath || process.env.CODEAI_LLAMA_SERVER;
+    if (explicit && existsSync(explicit)) return explicit;
+    const name = process.platform === "win32" ? "llama-server.exe" : "llama-server";
+    const candidates = [
+      path.join(this.opts.home, "bin", name),
+      path.join(this.opts.home, "bin", "llama.cpp", name),
+    ];
+    return candidates.find((p) => existsSync(p));
+  }
+
+  async load(model: LocalModel): Promise<RuntimeStatus> {
+    await this.unload();
+
+    const binary = this.resolveBinary();
+    if (!binary) {
+      throw new Error(
+        `No encontré llama-server. Colócalo en ${path.join(this.opts.home, "bin")} o define CODEAI_LLAMA_SERVER.`,
+      );
+    }
+    const file = modelFile(this.opts.home, model);
+    if (!existsSync(file)) throw new Error(`El modelo ${model.id} no está descargado`);
+
+    const port = await findFreePort(this.opts.port ?? 8123);
+    const args = [
+      "--model",
+      file,
+      "--host",
+      "127.0.0.1",
+      "--port",
+      String(port),
+      "--jinja",
+      "--ctx-size",
+      String(model.context || this.opts.context || 8192),
+      "-ngl",
+      String(this.opts.ngl ?? 99),
+    ];
+
+    this.status = { state: "loading", modelId: model.id, port, log: [] };
+    this.log(`$ ${binary} ${args.join(" ")}`);
+
+    const child = spawn(binary, args, { windowsHide: true });
+    this.child = child;
+    const forward = (chunk: Buffer) => {
+      for (const line of chunk.toString("utf8").split(/\r?\n/)) this.log(line);
+    };
+    child.stdout?.on("data", forward);
+    child.stderr?.on("data", forward);
+    child.on("exit", (code) => {
+      if (this.status.state === "loading" || this.status.state === "ready") {
+        this.status = {
+          ...this.status,
+          state: "error",
+          error: `llama-server terminó (código ${code ?? "?"})`,
+        };
+      }
+    });
+
+    try {
+      await waitHealth(port, 300_000, () => this.child?.exitCode === null);
+    } catch (err) {
+      await this.unload();
+      this.status = {
+        state: "error",
+        error: (err as Error).message,
+        log: this.status.log,
+      };
+      throw err;
+    }
+
+    this.status = {
+      state: "ready",
+      modelId: model.id,
+      port,
+      baseURL: `http://127.0.0.1:${port}/v1`,
+      log: this.status.log,
+    };
+    return this.status;
+  }
+
+  async unload(): Promise<void> {
+    const child = this.child;
+    this.child = undefined;
+    if (child?.pid) {
+      killTree(child);
+      await sleep(300);
+    }
+    this.status = { state: "idle", log: this.status.log };
+  }
+
+  private log(line: string): void {
+    const text = line.trim();
+    if (!text) return;
+    this.status.log = [...this.status.log.slice(-199), text];
+    this.opts.onLog?.(text);
+  }
+}
+
+export async function probeToolCalling(
+  baseURL: string,
+  model: string,
+): Promise<{ ok: boolean; ms: number; detail: string }> {
+  const started = Date.now();
+  try {
+    const res = await fetch(`${baseURL}/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model,
+        messages: [{ role: "user", content: "Usa la herramienta ping." }],
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "ping",
+              description: "Devuelve pong",
+              parameters: { type: "object", properties: {}, additionalProperties: false },
+            },
+          },
+        ],
+        tool_choice: "auto",
+        max_tokens: 64,
+        temperature: 0,
+      }),
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!res.ok) {
+      return { ok: false, ms: Date.now() - started, detail: `HTTP ${res.status}` };
+    }
+    const json = (await res.json()) as {
+      choices?: { message?: { tool_calls?: unknown[] } }[];
+    };
+    const calls = json.choices?.[0]?.message?.tool_calls?.length ?? 0;
+    return {
+      ok: calls > 0,
+      ms: Date.now() - started,
+      detail: calls > 0 ? "tool calling OK" : "el modelo no emitió tool_calls",
+    };
+  } catch (err) {
+    return { ok: false, ms: Date.now() - started, detail: (err as Error).message };
+  }
+}
+
+export async function findFreePort(start: number): Promise<number> {
+  for (let port = start; port < start + 50; port++) {
+    if (await isFree(port)) return port;
+  }
+  throw new Error(`Sin puerto libre a partir de ${start}`);
+}
+
+function isFree(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    server.once("error", () => resolve(false));
+    server.once("listening", () => server.close(() => resolve(true)));
+    server.listen(port, "127.0.0.1");
+  });
+}
+
+async function waitHealth(
+  port: number,
+  timeoutMs: number,
+  alive: () => boolean,
+): Promise<void> {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    if (!alive()) throw new Error("llama-server se cerró durante la carga");
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/health`, {
+        signal: AbortSignal.timeout(2000),
+      });
+      if (res.ok) return;
+    } catch {
+      // not ready yet
+    }
+    await sleep(1000);
+  }
+  throw new Error("Timeout esperando a llama-server (300s)");
+}
+
+function killTree(child: ChildProcess): void {
+  if (!child.pid) return;
+  if (process.platform === "win32") {
+    spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+      windowsHide: true,
+      stdio: "ignore",
+    });
+  } else {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // already dead
+    }
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}

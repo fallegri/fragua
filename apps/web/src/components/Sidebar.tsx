@@ -1,0 +1,81 @@
+import type { Session } from "../types.js";
+
+export function Sidebar({
+  sessions,
+  currentId,
+  workspace,
+  autoApprove,
+  onNew,
+  onSelect,
+  onDelete,
+  onOpenModels,
+  onEditWorkspace,
+  onToggleAutoApprove,
+}: {
+  sessions: Session[];
+  currentId?: string;
+  workspace: string;
+  autoApprove: boolean;
+  onNew: () => void;
+  onSelect: (id: string) => void;
+  onDelete: (id: string) => void;
+  onOpenModels: () => void;
+  onEditWorkspace: () => void;
+  onToggleAutoApprove: () => void;
+}) {
+  return (
+    <aside className="sidebar">
+      <div className="brand">
+        <span className="logo">⌘</span>
+        <span>codeAI</span>
+        <span className="tag">local-first</span>
+      </div>
+
+      <button className="btn primary new-session" onClick={onNew}>
+        + Nueva sesión
+      </button>
+
+      <div className="section-label">Sesiones</div>
+      <div className="sessions">
+        {sessions.length === 0 && <div className="muted small pad">Sin sesiones</div>}
+        {sessions.map((s) => (
+          <div
+            key={s.id}
+            className={`session ${s.id === currentId ? "active" : ""}`}
+            onClick={() => onSelect(s.id)}
+          >
+            <div className="session-main">
+              <span className="session-title">{s.title}</span>
+              <span className="session-meta">
+                {s.mode} · {s.model.split("/").pop()}
+              </span>
+            </div>
+            <button
+              className="icon-btn"
+              title="Eliminar"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDelete(s.id);
+              }}
+            >
+              ×
+            </button>
+          </div>
+        ))}
+      </div>
+
+      <div className="sidebar-footer">
+        <button className="btn ghost wide" onClick={onOpenModels}>
+          ⚙ Modelos locales
+        </button>
+        <button className="workspace" onClick={onEditWorkspace} title="Cambiar workspace">
+          <span className="dot-live" /> {workspace || "sin workspace"}
+        </button>
+        <label className="toggle">
+          <input type="checkbox" checked={autoApprove} onChange={onToggleAutoApprove} />
+          <span>Aprobar todo automáticamente</span>
+        </label>
+      </div>
+    </aside>
+  );
+}

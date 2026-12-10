@@ -1,0 +1,73 @@
+# codeAI — Plan
+
+Agente de código local-first, con runtime propio de modelos (estilo Ollama) y
+UI web. Nace como "vertical de desarrollo" y crece por *packs* (datos/BI, RAG).
+
+## Decisiones
+
+| Tema | Decisión |
+|---|---|
+| Runtime | Node ≥ 24 (`node:sqlite`, `fs.glob` nativos) |
+| Monorepo | npm workspaces: `apps/*`, `packages/*` |
+| LLM | Capa propia: OpenAI-compatible (streaming+tools) y Anthropic nativo |
+| Modelos locales | llama.cpp (`llama-server`) como sidecar gestionado |
+| Safetensors | Importación → conversión a GGUF → cuantización (fp16 7B = 14 GB no cabe en 8 GB) |
+| Persistencia | SQLite (`node:sqlite`) en `%APPDATA%\codeAI` |
+| Servidor | Hono + SSE |
+| UI | React + Vite + CSS propio |
+| Seguridad | *Path jail* al workspace, modo `plan` de solo lectura, aprobaciones |
+
+## Arquitectura
+
+```
+apps/web ──HTTP/SSE──▶ apps/server ──▶ packages/core ──▶ providers (nube/local)
+                           │                │
+                           └────────────▶ packages/runtime (descarga, llama-server)
+```
+
+- **core**: loop del agente, tools (`read/write/edit/list/glob/grep/bash`),
+  permisos, sesiones, adaptadores de proveedor.
+- **runtime**: catálogo de modelos, descarga reanudable desde HuggingFace,
+  supervisor de `llama-server`, *probe* de capacidades.
+- **server**: API REST + SSE; une core y runtime.
+- **web**: chat con streaming, timeline de tools, diffs, aprobaciones, selector
+  de modelo y descarga de modelos.
+
+## Hitos
+
+| # | Entrega | Aceptación |
+|---|---|---|
+| M0 | Monorepo + capa de modelos | Mismo código habla con OpenAI/Anthropic/Ollama |
+| M1 | Runtime propio | Descargar Qwen2.5-Coder-7B, arrancar en la 1070, responder |
+| M1b | Import safetensors | Convertir repo HF a GGUF Q4_K_M y servirlo |
+| M2 | Motor + tools | `plan`/`build`, aprobaciones, edición con diff |
+| M3 | UI web | Chat, tools, diffs, aprobaciones, modelos |
+| M4 | Contexto de repo + git | Repo map, commits, evals |
+| M5 | Empaquetado | Tauri |
+
+## Hardware de referencia
+
+GTX 1070 8 GB (Pascal, sin FlashAttention) + 32 GB RAM.
+
+- `Qwen2.5-Coder-7B-Instruct Q4_K_M` (~4.7 GB): 8–16k contexto, 20–30 tok/s.
+- 14B Q4: *offload* parcial, 6–12 tok/s.
+- CUDA funciona; **Vulkan** suele ser más estable en Pascal.
+
+## Estado
+
+- **M0 ✅** monorepo, capa de proveedores, sesiones, SSE.
+- **M1 ✅ (código)** catálogo, descarga HF reanudable, supervisor de
+  `llama-server`, probe de tool calling. *No probado aún con un GGUF real.*
+- **M1b ⏳** import safetensors → GGUF (requiere pack Python).
+- **M2 ✅** loop, tools, plan/build, aprobaciones, path jail.
+- **M3 ✅** UI web servida por el API.
+- **M4 ⏳** repo map, git, evals.
+- **M5 ⏳** Tauri.
+
+## Riesgos
+
+1. Fiabilidad del `edit` (string-replace con contexto único).
+2. Tool calling de modelos 7B → mitigado con `--jinja` y esquemas simples.
+3. Conversión safetensors requiere Python+torch (~2 GB) → *pack* opcional.
+4. Gestión de procesos en Windows (puertos, crash-restart, logs).
+5. Licencias de los modelos descargados.

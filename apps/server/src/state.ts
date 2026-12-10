@@ -1,0 +1,89 @@
+import { mkdirSync } from "node:fs";
+import path from "node:path";
+import {
+  homeDir,
+  loadConfig,
+  saveConfig,
+  SessionStore,
+  buildRegistry,
+  createTools,
+  OpenAIProvider,
+  type AppConfig,
+  type Registry,
+  type ToolDef,
+} from "@codeai/core";
+import { RuntimeManager, type RuntimeEvent } from "@codeai/runtime";
+import type { Run } from "./runs.js";
+
+export class AppState {
+  config: AppConfig;
+  registry: Registry;
+  sessions: SessionStore;
+  runtime: RuntimeManager;
+  tools: ToolDef[];
+  runs = new Map<string, Run>();
+
+  private modelListeners = new Set<(event: RuntimeEvent) => void>();
+
+  constructor() {
+    this.config = loadConfig();
+
+    // Running the server from apps/server should not jail the agent there.
+    if (/[\\/]apps[\\/]server$/.test(this.config.workspace)) {
+      this.config.workspace = path.resolve(this.config.workspace, "..", "..");
+    }
+    mkdirSync(this.config.workspace, { recursive: true });
+
+    this.registry = buildRegistry(this.config);
+    this.sessions = new SessionStore(path.join(homeDir(), "sessions.db"));
+    this.tools = createTools();
+    this.runtime = new RuntimeManager({
+      home: homeDir(),
+      binaryPath: this.config.local.llamaServerPath,
+      port: this.config.local.port,
+      ngl: this.config.local.ngl,
+      context: this.config.local.context,
+    });
+
+    this.runtime.on((event) => {
+      if (event.type === "status") this.registerLocal(event.status);
+      for (const listener of this.modelListeners) listener(event);
+    });
+    this.registerLocal(this.runtime.status());
+
+    if (!path.isAbsolute(this.config.workspace)) {
+      this.config.workspace = path.resolve(this.config.workspace);
+    }
+  }
+
+  private registerLocal(status: {
+    state: string;
+    baseURL?: string;
+    modelId?: string;
+  }): void {
+    this.registry.removeProvider("local");
+    if (status.state === "ready" && status.baseURL && status.modelId) {
+      this.registry.add(
+        new OpenAIProvider("local", status.baseURL, "local"),
+        [status.modelId],
+        { local: true },
+      );
+    }
+  }
+
+  onModels(listener: (event: RuntimeEvent) => void): () => void {
+    this.modelListeners.add(listener);
+    return () => this.modelListeners.delete(listener);
+  }
+
+  log(line: string): void {
+    for (const listener of this.modelListeners) listener({ type: "log", line });
+  }
+
+  updateConfig(patch: Partial<AppConfig>): AppConfig {
+    this.config = { ...this.config, ...patch };
+    if (patch.local) this.config.local = { ...this.config.local, ...patch.local };
+    saveConfig(this.config);
+    return this.config;
+  }
+}

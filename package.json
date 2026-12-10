@@ -1,0 +1,32 @@
+{
+  "name": "codeai",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev:server": "npm run dev -w @codeai/server",
+    "dev:web": "npm run dev -w @codeai/web",
+    "build:web": "npm run build -w @codeai/web",
+    "typecheck": "tsc -p packages/core --noEmit && tsc -p packages/runtime --noEmit && tsc -p apps/server --noEmit && tsc -p apps/web --noEmit",
+    "smoke": "tsx scripts/smoke.ts",
+    "smoke:agent": "tsx scripts/smoke-agent.ts",
+    "smoke:api": "tsx scripts/smoke-api.ts",
+    "init": "tsx scripts/init-config.ts",
+    "check": "npm run typecheck && npm run smoke && npm run smoke:agent && npm run smoke:api"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true
+  }
+}
