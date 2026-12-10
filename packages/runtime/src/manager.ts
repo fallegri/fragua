@@ -62,7 +62,13 @@ export class RuntimeManager {
     for (const model of saved.values()) {
       if (!catalogIds.has(model.id)) merged.push(model);
     }
-    return merged;
+    // A partial file is expected while a download is running; do not surface
+    // it as an error ("incomplete") in that window.
+    return merged.map((m) =>
+      this.downloading.has(m.id)
+        ? { ...m, downloaded: false, error: undefined }
+        : m,
+    );
   }
 
   get(id: string): LocalModel | undefined {
