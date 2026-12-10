@@ -7,6 +7,7 @@ export function modelsDir(home: string): string {
 }
 
 export function modelFile(home: string, model: LocalModel): string {
+  if (model.filePath) return model.filePath;
   return path.join(modelsDir(home), model.id, path.basename(model.file));
 }
 
@@ -27,10 +28,14 @@ export class ModelStore {
   }
 
   list(): LocalModel[] {
-    return this.models.map((m) => ({
-      ...m,
-      downloaded: existsSync(modelFile(this.home, m)),
-    }));
+    return this.models.map((m) => {
+      const downloaded = existsSync(modelFile(this.home, m));
+      return {
+        ...m,
+        downloaded,
+        missing: Boolean(m.filePath) && !downloaded,
+      };
+    });
   }
 
   get(id: string): LocalModel | undefined {

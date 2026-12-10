@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createTools, toolMap, type ToolContext } from "@codeai/core";
-import { LlamaSupervisor } from "@codeai/runtime";
+import { LlamaSupervisor, RuntimeManager } from "@codeai/runtime";
 
 const dir = await mkdtemp(path.join(tmpdir(), "codeai-smoke-"));
 const tools = toolMap(createTools());
@@ -75,6 +75,32 @@ await mkdir(path.dirname(custom), { recursive: true });
 await writeFile(custom, "fake-binary");
 supervisor.setBinaryPath(custom);
 check("runtime: setBinaryPath en caliente", supervisor.resolveBinary() === custom);
+
+const rtHome = await mkdtemp(path.join(tmpdir(), "codeai-rt-"));
+const manager = new RuntimeManager({ home: rtHome });
+const gguf = path.join(rtHome, "my-model.gguf");
+await writeFile(gguf, "fake-weights");
+const imported = await manager.importModel({ path: gguf });
+check("runtime: importa GGUF existente", imported.filePath === gguf, imported.id);
+check("runtime: el import aparece descargado", manager.get(imported.id)?.downloaded === true);
+check(
+  "runtime: no duplica ids al importar",
+  (await manager.importModel({ path: gguf })).id !== imported.id,
+);
+
+const notGguf = path.join(rtHome, "model.bin");
+await writeFile(notGguf, "x");
+const wrongType = await manager
+  .importModel({ path: notGguf })
+  .then(() => null)
+  .catch((err: Error) => err);
+check("runtime: import exige .gguf", wrongType instanceof Error, wrongType?.message ?? "");
+
+const missingPath = await manager
+  .importModel({ path: path.join(rtHome, "nope.gguf") })
+  .then(() => null)
+  .catch((err: Error) => err);
+check("runtime: import valida que exista", missingPath instanceof Error);
 
 console.log(failures ? `\n${failures} fallo(s)` : "\ntodo correcto");
 process.exit(failures ? 1 : 0);

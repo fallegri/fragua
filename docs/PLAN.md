@@ -56,8 +56,8 @@ GTX 1070 8 GB (Pascal, sin FlashAttention) + 32 GB RAM.
 ## Estado
 
 - **M0 ✅** monorepo, capa de proveedores, sesiones, SSE.
-- **M1 ✅ (código)** catálogo, descarga HF reanudable, supervisor de
-  `llama-server`, probe de tool calling. *No probado aún con un GGUF real.*
+- **M1 ✅** catálogo, descarga HF reanudable, instalador de `llama-server`,
+  supervisor, probe de tool calling. *Verificado con un GGUF real.*
 - **M1b ⏳** import safetensors → GGUF (requiere pack Python).
 - **M2 ✅** loop, tools, plan/build, aprobaciones, path jail.
 - **M3 ✅** UI web servida por el API.

@@ -106,6 +106,25 @@ export function createApp(state: AppState) {
     return c.json({ ok: true });
   });
 
+  app.post("/api/models/import", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      path?: string;
+      label?: string;
+      context?: number;
+    };
+    if (!body.path) return c.json({ error: "falta la ruta del archivo" }, 400);
+    try {
+      const model = await state.runtime.importModel({
+        path: body.path,
+        label: body.label,
+        context: body.context,
+      });
+      return c.json({ model });
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  });
+
   app.post("/api/models/binary/install", async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as {
       backend?: "auto" | "cuda" | "vulkan" | "cpu";

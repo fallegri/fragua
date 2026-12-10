@@ -47,10 +47,15 @@ Abre `http://127.0.0.1:5173`.
 
 ## Modelos locales
 
-1. Pon `llama-server` en `%APPDATA%\codeAI\bin\llama-server.exe` (o define
-   `llamaServerPath` / `CODEAI_LLAMA_SERVER`).
-2. En la UI, descarga un GGUF del catálogo y pulsa **Cargar**.
-3. El modelo aparece como `local/<id>` y el agente lo usa como cualquier otro.
+1. En la UI, abre **⚙ Modelos locales** y pulsa **Descargar llama.cpp**
+   (elige `vulkan` si tienes una GTX 10xx; `auto` también elige Vulkan).
+2. Descarga un GGUF del catálogo, o pega la ruta de uno que ya tengas
+   (se usa en su sitio, no se copia). Enlaces a Hugging Face dentro del panel.
+3. Pulsa **Cargar**. El modelo aparece como `local/<id>` y el agente lo usa
+   como cualquier otro.
+
+Flujo verificado con un GGUF real: descarga del motor (39 MB Vulkan),
+extracción, carga, chat y liberación de VRAM.
 
 ## Estructura
 
@@ -79,7 +84,7 @@ npm run build:web    # UI estática; el server la sirve en :7317
 | Hito | Estado |
 |---|---|
 | M0 · monorepo + capa de modelos | ✅ |
-| M1 · runtime propio (catálogo, descarga, supervisor, probe) | ✅ código; falta probarlo con un GGUF real |
+| M1 · runtime propio (catálogo, descarga, supervisor, probe) | ✅ probado con GGUF real |
 | M1b · import safetensors → GGUF | ⏳ pendiente (pack Python opcional) |
 | M2 · motor + tools + plan/build | ✅ |
 | M3 · UI web | ✅ |

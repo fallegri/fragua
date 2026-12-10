@@ -38,6 +38,7 @@ export default function App() {
   const [model, setModel] = useState("");
   const [input, setInput] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [panelError, setPanelError] = useState<string | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
   const refreshSessions = useCallback(async () => {
@@ -46,10 +47,11 @@ export default function App() {
   }, []);
 
   const refreshModels = useCallback(async () => {
-    const res = await api.models();
+    const [res, next] = await Promise.all([api.models(), api.info()]);
     setAllModels(res.models);
     setLocalModels(res.local);
     setRuntime(res.runtime);
+    setInfo(next);
   }, []);
 
   useEffect(() => {
@@ -251,6 +253,35 @@ export default function App() {
     setInfo(next);
   };
 
+  const importModel = async (filePath: string) => {
+    setPanelError(null);
+    try {
+      await api.importModel(filePath);
+      await refreshModels();
+    } catch (err) {
+      setPanelError((err as Error).message);
+    }
+  };
+
+  const installBinary = async (backend: "auto" | "cuda" | "vulkan" | "cpu") => {
+    setPanelError(null);
+    try {
+      await api.installBinary(backend);
+    } catch (err) {
+      setPanelError((err as Error).message);
+    }
+  };
+
+  const loadModel = async (id: string) => {
+    setPanelError(null);
+    try {
+      await api.loadModel(id);
+      setShowModels(false);
+    } catch (err) {
+      setPanelError((err as Error).message);
+    }
+  };
+
   const providers = groupByProvider(allModels);
 
   return (
@@ -391,20 +422,27 @@ export default function App() {
         runtime={runtime}
         binary={info?.binary ?? null}
         logs={logs}
-        onDownload={(id) => void api.downloadModel(id)}
-        onLoad={(id) => {
-          void api.loadModel(id);
-          setShowModels(false);
+        error={panelError}
+        onDismissError={() => setPanelError(null)}
+        onDownload={(id) => {
+          setPanelError(null);
+          void api.downloadModel(id).catch((err) => setPanelError((err as Error).message));
         }}
+        onLoad={(id) => void loadModel(id)}
         onUnload={() => void api.unloadModel()}
         onDelete={(id) => {
           void api.deleteModel(id);
           void refreshModels();
         }}
         onCustom={(repo) => {
-          void api.customModel(repo).then(() => refreshModels());
+          setPanelError(null);
+          void api
+            .customModel(repo)
+            .then(() => refreshModels())
+            .catch((err) => setPanelError((err as Error).message));
         }}
-        onInstall={() => void api.installBinary()}
+        onImport={(path) => void importModel(path)}
+        onInstall={(backend) => void installBinary(backend)}
       />
     </div>
   );

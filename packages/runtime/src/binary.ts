@@ -11,6 +11,14 @@ interface ReleaseAsset {
   size: number;
 }
 
+interface Release {
+  tag_name: string;
+  prerelease?: boolean;
+  assets: ReleaseAsset[];
+}
+
+const ARCHIVE = /\.(zip|tar\.gz)$/i;
+
 export function hasNvidia(): boolean {
   try {
     return spawnSync("nvidia-smi", ["-L"], { windowsHide: true }).status === 0;
@@ -25,6 +33,49 @@ function platformToken(): string {
   return "ubuntu";
 }
 
+/** Release assets are published per CPU arch; pick the one matching this host. */
+function archTokens(): string[] {
+  if (process.arch === "arm64") return ["arm64", "aarch64"];
+  if (process.arch === "ia32") return ["x86", "i686"];
+  return ["x64", "x86_64", "amd64"];
+}
+
+/**
+ * The `/releases/latest` endpoint points at a source-only tag, while the actual
+ * binaries are published as `bNNNNN` releases. Scan recent releases and pick the
+ * newest one that ships a build for this platform.
+ */
+async function findRelease(): Promise<{ release: Release; plat: string }> {
+  const plat = platformToken();
+  const res = await fetch(
+    "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=30",
+    {
+      headers: {
+        accept: "application/vnd.github+json",
+        "user-agent": "codeAI",
+      },
+    },
+  );
+  if (!res.ok) throw new Error(`GitHub HTTP ${res.status} al buscar releases`);
+  const releases = (await res.json()) as Release[];
+
+  const release = releases.find((r) =>
+    r.assets.some(
+      (a) =>
+        /^llama-/i.test(a.name) &&
+        ARCHIVE.test(a.name) &&
+        a.name.toLowerCase().includes(`-bin-${plat}-`) &&
+        archTokens().some((t) => a.name.toLowerCase().includes(t)),
+    ),
+  );
+  if (!release) {
+    throw new Error(
+      `No encontré builds de llama.cpp para ${plat} en los últimos ${releases.length} releases`,
+    );
+  }
+  return { release, plat };
+}
+
 /**
  * Downloads a llama.cpp release build and extracts it under `<home>/bin/<tag>`.
  * Returns the absolute path to `llama-server`.
@@ -34,44 +85,67 @@ export async function installLlamaServer(
   backend: Backend = "auto",
   onLog: (line: string) => void = () => {},
 ): Promise<string> {
-  const res = await fetch(
-    "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest",
-    { headers: { accept: "application/vnd.github+json" } },
-  );
-  if (!res.ok) throw new Error(`GitHub HTTP ${res.status} al buscar releases`);
-  const release = (await res.json()) as {
-    tag_name: string;
-    assets: ReleaseAsset[];
-  };
+  const { release, plat } = await findRelease();
 
-  const plat = platformToken();
+  const assets = release.assets.filter(
+    (a) =>
+      ARCHIVE.test(a.name) &&
+      a.name.toLowerCase().includes(`-bin-${plat}-`) &&
+      archTokens().some((t) => a.name.toLowerCase().includes(t)),
+  );
+  // The release also ships runtime-only packs (`cudart-…`); full builds start
+  // with `llama-…`.
+  const builds = assets.filter((a) => /^llama-/i.test(a.name));
+  if (!builds.length) throw new Error(`No hay build de llama.cpp para ${plat}`);
+
+  // Vulkan works on NVIDIA too and is ~10x smaller than the CUDA bundle, which
+  // is the sane default on older cards (Pascal). CUDA stays selectable.
   const order: string[] =
     backend === "auto"
       ? hasNvidia()
-        ? ["cuda", "vulkan", "cpu"]
+        ? ["vulkan", "cuda", "cpu"]
         : ["vulkan", "cpu"]
       : [backend];
 
-  const zips = release.assets.filter(
-    (a) => a.name.endsWith(".zip") && a.name.toLowerCase().includes(plat),
-  );
-  if (!zips.length) throw new Error(`No hay build de llama.cpp para ${plat}`);
-
-  const asset =
-    order
-      .map((b) => zips.find((a) => a.name.toLowerCase().includes(b)))
-      .find(Boolean) ?? zips[0]!;
+  const match = (b: string) => builds.find((a) => a.name.toLowerCase().includes(`-${b}-`));
+  const asset = order.map(match).find(Boolean) ?? builds[0]!;
+  const used = order.find((b) => match(b) === asset) ?? "cpu";
 
   const tag = release.tag_name.replace(/[^a-z0-9._-]+/gi, "-");
-  const dir = path.join(home, "bin", tag);
+  const dir = path.join(home, "bin", `${tag}-${used}`);
   mkdirSync(dir, { recursive: true });
-  const zip = path.join(home, "bin", `${tag}.zip`);
+  const ext = asset.name.toLowerCase().endsWith(".tar.gz") ? ".tar.gz" : ".zip";
+  const archive = path.join(home, "bin", `${tag}-${used}${ext}`);
 
   onLog(`descargando ${asset.name} (${(asset.size / 1e6).toFixed(0)} MB)`);
-  await downloadFile(asset.browser_download_url, zip, () => {}, undefined, undefined);
+  await downloadFile(asset.browser_download_url, archive, () => {}, undefined, undefined);
 
   onLog(`extrayendo en ${dir}`);
-  await extractZip(zip, dir);
+  await extractArchive(archive, dir);
+
+  // CUDA builds link against a separately published CUDA runtime pack.
+  if (used === "cuda") {
+    const version = /cuda-([\d.]+)-([a-z0-9]+)/i.exec(asset.name);
+    const cudart = assets.find(
+      (a) =>
+        /^cudart/i.test(a.name) &&
+        (!version ||
+          a.name.toLowerCase().includes(`cuda-${version[1]}-${version[2]}`.toLowerCase())),
+    );
+    if (cudart) {
+      const extra = path.join(home, "bin", `${tag}-cudart${ext}`);
+      onLog(`descargando runtime CUDA (${(cudart.size / 1e6).toFixed(0)} MB)`);
+      await downloadFile(cudart.browser_download_url, extra, () => {}, undefined, undefined);
+      await extractArchive(extra, dir);
+      try {
+        rmSync(extra, { force: true });
+      } catch {
+        // non fatal
+      }
+    } else {
+      onLog("aviso: no encontré el runtime CUDA (cudart); si falla, usa vulkan");
+    }
+  }
 
   const exe = findFile(dir, process.platform === "win32" ? "llama-server.exe" : "llama-server");
   if (!exe) throw new Error("No encontré llama-server en el paquete descargado");
@@ -80,36 +154,42 @@ export async function installLlamaServer(
     throw new Error(`llama-server extraído parece inválido (${size} bytes)`);
   }
 
-  // The zip is ~200-400 MB; keep only the extracted build.
+  // The archive is ~40-800 MB; keep only the extracted build.
   try {
-    rmSync(zip, { force: true });
+    rmSync(archive, { force: true });
   } catch {
     // non fatal
   }
 
-  onLog(`llama-server listo: ${exe}`);
+  onLog(`llama-server listo (${used}): ${exe}`);
   return exe;
 }
 
-function extractZip(zip: string, dest: string): Promise<void> {
+function extractArchive(archive: string, dest: string): Promise<void> {
+  const isZip = archive.toLowerCase().endsWith(".zip");
   const cmd =
-    process.platform === "win32"
+    isZip && process.platform === "win32"
       ? {
           file: "powershell.exe",
           args: [
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            `Expand-Archive -LiteralPath '${zip}' -DestinationPath '${dest}' -Force`,
+            `Expand-Archive -LiteralPath '${archive}' -DestinationPath '${dest}' -Force`,
           ],
         }
-      : { file: "unzip", args: ["-o", zip, "-d", dest] };
+      : {
+          file: "tar",
+          args: ["-xf", archive, "-C", dest],
+        };
 
   return new Promise((resolve, reject) => {
     const child = spawn(cmd.file, cmd.args, { windowsHide: true });
     child.on("error", reject);
     child.on("close", (code) =>
-      code === 0 ? resolve() : reject(new Error(`unzip terminó con código ${code}`)),
+      code === 0
+        ? resolve()
+        : reject(new Error(`extracción terminó con código ${code} (${path.basename(archive)})`)),
     );
   });
 }

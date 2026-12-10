@@ -56,10 +56,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ repo }),
     }),
-  installBinary: () =>
+  importModel: (path: string, label?: string) =>
+    json<{ model: LocalModel }>("/api/models/import", {
+      method: "POST",
+      body: JSON.stringify({ path, label }),
+    }),
+  installBinary: (backend: "auto" | "cuda" | "vulkan" | "cpu" = "auto") =>
     json<{ started: boolean }>("/api/models/binary/install", {
       method: "POST",
-      body: JSON.stringify({}),
+      body: JSON.stringify({ backend }),
     }),
   approve: (runId: string, approvalId: string, approved: boolean) =>
     json<{ ok: boolean }>(`/api/runs/${runId}/approve`, {

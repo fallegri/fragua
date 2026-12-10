@@ -700,6 +700,10 @@ pre {
   justify-content: flex-start;
 }
 
+.row.wrap {
+  flex-wrap: wrap;
+}
+
 .pill {
   font-size: 10.5px;
   text-transform: uppercase;
@@ -776,6 +780,7 @@ pre {
 
 .custom .input {
   flex: 1;
+  min-width: 0;
   max-width: none;
 }
 
@@ -792,6 +797,39 @@ pre {
 
 .error-text {
   color: #f0a3a3;
+}
+
+.error-banner.compact {
+  margin: 0;
+  font-size: 12.5px;
+}
+
+.link-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.link-row a {
+  color: #a78bfa;
+  text-decoration: none;
+  font-size: 12.5px;
+}
+
+.link-row a:hover {
+  text-decoration: underline;
+}
+
+.ellipsis {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.select.compact {
+  max-width: 110px;
+  padding: 5px 8px;
 }
 
 .notice {

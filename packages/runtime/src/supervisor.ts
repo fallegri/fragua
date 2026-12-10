@@ -49,7 +49,8 @@ export class LlamaSupervisor {
     const binary = this.resolveBinary();
     if (!binary) {
       throw new Error(
-        `No encontré llama-server. Colócalo en ${path.join(this.opts.home, "bin")} o define CODEAI_LLAMA_SERVER.`,
+        "Falta llama-server: usa «Descargar llama.cpp» en Modelos locales " +
+          `(o define CODEAI_LLAMA_SERVER / colócalo en ${path.join(this.opts.home, "bin")}).`,
       );
     }
     const file = modelFile(this.opts.home, model);

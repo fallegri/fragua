@@ -54,7 +54,9 @@ export interface LocalModel {
   file: string;
   context: number;
   sizeBytes?: number;
+  filePath?: string;
   downloaded?: boolean;
+  missing?: boolean;
   progress?: number;
   error?: string;
 }

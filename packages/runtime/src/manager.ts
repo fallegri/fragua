@@ -1,3 +1,5 @@
+import { stat } from "node:fs/promises";
+import path from "node:path";
 import { CATALOG, resolveHfFile, slugify } from "./catalog.js";
 import { downloadFile, hfResolveUrl } from "./download.js";
 import { modelFile, ModelStore } from "./store.js";
@@ -121,6 +123,44 @@ export class RuntimeManager {
     };
     this.store.upsert(model);
     this.emit({ type: "model", model });
+    return model;
+  }
+
+  /**
+   * Registers a GGUF the user already downloaded (external path).
+   * The file stays where it is: nothing is copied or moved.
+   */
+  async importModel(input: {
+    path: string;
+    label?: string;
+    context?: number;
+  }): Promise<LocalModel> {
+    const cleaned = input.path.trim().replace(/^"|"$/g, "");
+    const file = path.resolve(cleaned);
+    const info = await stat(file).catch(() => null);
+    if (!info?.isFile()) throw new Error(`No existe el archivo: ${file}`);
+    if (!file.toLowerCase().endsWith(".gguf")) {
+      throw new Error("El archivo debe ser un .gguf (llama.cpp no carga safetensors directamente)");
+    }
+
+    const base = slugify(path.basename(file, path.extname(file))) || "model";
+    let id = base;
+    let n = 1;
+    while (this.store.get(id)) {
+      n++;
+      id = `${base}-${n}`;
+    }
+
+    const model: LocalModel = {
+      id,
+      label: input.label?.trim() || path.basename(file),
+      repo: "local",
+      file: path.basename(file),
+      context: input.context ?? 8192,
+      filePath: file,
+    };
+    this.store.upsert(model);
+    this.emit({ type: "model", model: { ...model, downloaded: true } });
     return model;
   }
 
