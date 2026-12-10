@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
+import { findFile } from "./binary.js";
 import { modelFile } from "./store.js";
 import type { LocalModel, RuntimeStatus } from "./types.js";
 
@@ -17,22 +18,29 @@ export interface SupervisorOptions {
 export class LlamaSupervisor {
   status: RuntimeStatus = { state: "idle", log: [] };
   private child?: ChildProcess;
+  private binaryPath?: string;
 
-  constructor(private readonly opts: SupervisorOptions) {}
+  constructor(private readonly opts: SupervisorOptions) {
+    this.binaryPath = opts.binaryPath;
+  }
 
   get running(): boolean {
     return this.status.state === "ready" || this.status.state === "loading";
   }
 
+  /** Allows wiring a freshly installed binary without restarting the server. */
+  setBinaryPath(binaryPath: string | undefined): void {
+    this.binaryPath = binaryPath;
+  }
+
   resolveBinary(): string | undefined {
-    const explicit = this.opts.binaryPath || process.env.CODEAI_LLAMA_SERVER;
+    const explicit = this.binaryPath || process.env.CODEAI_LLAMA_SERVER;
     if (explicit && existsSync(explicit)) return explicit;
     const name = process.platform === "win32" ? "llama-server.exe" : "llama-server";
-    const candidates = [
-      path.join(this.opts.home, "bin", name),
-      path.join(this.opts.home, "bin", "llama.cpp", name),
-    ];
-    return candidates.find((p) => existsSync(p));
+    const flat = path.join(this.opts.home, "bin", name);
+    if (existsSync(flat)) return flat;
+    // Release packs extract into bin/<tag>/llama-server.exe.
+    return findFile(path.join(this.opts.home, "bin"), name);
   }
 
   async load(model: LocalModel): Promise<RuntimeStatus> {

@@ -155,4 +155,10 @@ export class RuntimeManager {
     await this.supervisor.unload();
     this.emit({ type: "status", status: this.supervisor.status });
   }
+
+  /** Wire a just-installed llama-server without a restart. */
+  setBinaryPath(binaryPath: string | undefined): void {
+    this.supervisor.setBinaryPath(binaryPath);
+    this.emit({ type: "status", status: this.supervisor.status });
+  }
 }

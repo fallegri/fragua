@@ -114,6 +114,7 @@ export function createApp(state: AppState) {
       state.log(line),
     )
       .then((binary) => {
+        state.runtime.setBinaryPath(binary);
         state.updateConfig({ local: { ...state.config.local, llamaServerPath: binary } });
         state.log(`llama-server instalado en ${binary}`);
       })

@@ -1,7 +1,8 @@
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createTools, toolMap, type ToolContext } from "@codeai/core";
+import { LlamaSupervisor } from "@codeai/runtime";
 
 const dir = await mkdtemp(path.join(tmpdir(), "codeai-smoke-"));
 const tools = toolMap(createTools());
@@ -55,6 +56,25 @@ const bash = await tools
   .get("run_bash")!
   .run({ command: 'node -e "console.log(6*7)"' }, ctx);
 check("run_bash", bash.content.includes("42"), bash.content.trim());
+
+// runtime: localización del binario de llama.cpp
+const binHome = await mkdtemp(path.join(tmpdir(), "codeai-bin-"));
+const exeName = process.platform === "win32" ? "llama-server.exe" : "llama-server";
+const nested = path.join(binHome, "bin", "llama-b9999", exeName);
+await mkdir(path.dirname(nested), { recursive: true });
+await writeFile(nested, "fake-binary");
+const supervisor = new LlamaSupervisor({ home: binHome });
+check(
+  "runtime: encuentra binario en bin/<tag>/",
+  supervisor.resolveBinary() === nested,
+  supervisor.resolveBinary() ?? "null",
+);
+
+const custom = path.join(binHome, "custom", exeName);
+await mkdir(path.dirname(custom), { recursive: true });
+await writeFile(custom, "fake-binary");
+supervisor.setBinaryPath(custom);
+check("runtime: setBinaryPath en caliente", supervisor.resolveBinary() === custom);
 
 console.log(failures ? `\n${failures} fallo(s)` : "\ntodo correcto");
 process.exit(failures ? 1 : 0);

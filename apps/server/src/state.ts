@@ -83,6 +83,9 @@ export class AppState {
   updateConfig(patch: Partial<AppConfig>): AppConfig {
     this.config = { ...this.config, ...patch };
     if (patch.local) this.config.local = { ...this.config.local, ...patch.local };
+    if (patch.local?.llamaServerPath !== undefined) {
+      this.runtime.setBinaryPath(patch.local.llamaServerPath || undefined);
+    }
     saveConfig(this.config);
     return this.config;
   }

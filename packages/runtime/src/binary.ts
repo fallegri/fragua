@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import { downloadFile } from "./download.js";
 
@@ -75,6 +75,18 @@ export async function installLlamaServer(
 
   const exe = findFile(dir, process.platform === "win32" ? "llama-server.exe" : "llama-server");
   if (!exe) throw new Error("No encontré llama-server en el paquete descargado");
+  const size = statSync(exe).size;
+  if (size < 1_000_000) {
+    throw new Error(`llama-server extraído parece inválido (${size} bytes)`);
+  }
+
+  // The zip is ~200-400 MB; keep only the extracted build.
+  try {
+    rmSync(zip, { force: true });
+  } catch {
+    // non fatal
+  }
+
   onLog(`llama-server listo: ${exe}`);
   return exe;
 }
@@ -102,7 +114,7 @@ function extractZip(zip: string, dest: string): Promise<void> {
   });
 }
 
-function findFile(dir: string, name: string): string | undefined {
+export function findFile(dir: string, name: string): string | undefined {
   if (!existsSync(dir)) return undefined;
   for (const entry of readdirSync(dir)) {
     const full = path.join(dir, entry);
