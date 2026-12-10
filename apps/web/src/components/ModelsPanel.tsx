@@ -131,6 +131,7 @@ export function ModelsPanel({
                   {m.missing && (
                     <div className="error-text small">el archivo ya no está en disco</div>
                   )}
+                  {m.error && <div className="error-text small">{m.error}</div>}
                   {!m.downloaded && progress > 0 && progress < 1 && (
                     <div className="progress">
                       <div style={{ width: `${Math.round(progress * 100)}%` }} />
@@ -151,7 +152,7 @@ export function ModelsPanel({
                       Descargar
                     </button>
                   )}
-                  {(m.downloaded || m.missing) && (
+                  {(m.downloaded || m.missing || m.error) && (
                     <button
                       className="icon-btn"
                       title={m.filePath ? "Quitar de la lista (no borra el archivo)" : "Eliminar"}

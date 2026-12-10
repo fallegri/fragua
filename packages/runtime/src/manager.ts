@@ -1,7 +1,12 @@
-import { stat } from "node:fs/promises";
+import { stat, rm, open } from "node:fs/promises";
 import path from "node:path";
 import { CATALOG, resolveHfFile, slugify } from "./catalog.js";
-import { downloadFile, hfResolveUrl } from "./download.js";
+import {
+  downloadFile,
+  hfFileInfo,
+  hfResolveUrl,
+  sha256File,
+} from "./download.js";
 import { modelFile, ModelStore } from "./store.js";
 import { LlamaSupervisor, probeToolCalling } from "./supervisor.js";
 import type { LocalModel, RuntimeStatus } from "./types.js";
@@ -71,31 +76,85 @@ export class RuntimeManager {
 
     const controller = new AbortController();
     this.downloading.set(id, controller);
-    this.store.upsert(model);
+    const dest = modelFile(this.opts.home, model);
+    const token = process.env.HF_TOKEN || process.env.HUGGING_FACE_HUB_TOKEN;
+
+    this.store.upsert({ ...model, downloaded: false, progress: 0, error: undefined });
 
     try {
+      // Hugging Face exposes the exact LFS size and sha256; catalog sizes are
+      // only approximate, so never trust the byte count from the catalogue.
+      const hf = await hfFileInfo(model.repo, model.file, token);
       let lastEmit = 0;
-      await downloadFile(
-        hfResolveUrl(model.repo, model.file),
-        modelFile(this.opts.home, model),
-        ({ received, total }) => {
-          const now = Date.now();
-          if (now - lastEmit < 400 && received !== total) return;
-          lastEmit = now;
-          const updated: LocalModel = {
+      const onProgress = ({ received, total }: { received: number; total?: number }) => {
+        const now = Date.now();
+        if (now - lastEmit < 400 && received !== total) return;
+        lastEmit = now;
+        this.emit({
+          type: "model",
+          model: {
             ...model,
+            sizeBytes: hf.size ?? model.sizeBytes,
             progress: total ? Math.min(1, received / total) : undefined,
             downloaded: false,
-          };
-          this.emit({ type: "model", model: updated });
-        },
-        controller.signal,
-        process.env.HF_TOKEN || process.env.HUGGING_FACE_HUB_TOKEN,
-      );
-      const done: LocalModel = { ...model, downloaded: true, progress: 1 };
+            error: undefined,
+          },
+        });
+      };
+
+      let lastError: Error | undefined;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          await downloadFile(
+            hfResolveUrl(model.repo, model.file),
+            dest,
+            onProgress,
+            controller.signal,
+            token,
+            hf.size ?? model.sizeBytes,
+          );
+          const actual = (await stat(dest)).size;
+          if (hf.size && actual !== hf.size) {
+            throw new Error(`Tamaño incorrecto: ${actual} de ${hf.size} bytes`);
+          }
+          if (!(await isGgufFile(dest))) {
+            throw new Error("El archivo descargado no es un GGUF válido");
+          }
+          if (hf.sha256 && (await sha256File(dest)) !== hf.sha256) {
+            throw new Error("La descarga no coincide con el checksum de Hugging Face");
+          }
+          lastError = undefined;
+          break;
+        } catch (err) {
+          lastError = err as Error;
+          // A resumed file with a corrupt tail can never be fixed by appending,
+          // so drop it and retry once from scratch.
+          await rm(dest, { force: true }).catch(() => undefined);
+          if (controller.signal.aborted) throw lastError;
+        }
+      }
+      if (lastError) throw lastError;
+
+      const done: LocalModel = {
+        ...model,
+        sizeBytes: hf.size ?? (await stat(dest)).size,
+        downloaded: true,
+        progress: 1,
+        error: undefined,
+      };
       this.store.upsert(done);
       this.emit({ type: "model", model: done });
       return done;
+    } catch (err) {
+      const failed: LocalModel = {
+        ...model,
+        downloaded: false,
+        progress: undefined,
+        error: (err as Error).message,
+      };
+      this.store.upsert(failed);
+      this.emit({ type: "model", model: failed });
+      throw err;
     } finally {
       this.downloading.delete(id);
     }
@@ -142,6 +201,12 @@ export class RuntimeManager {
     if (!file.toLowerCase().endsWith(".gguf")) {
       throw new Error("El archivo debe ser un .gguf (llama.cpp no carga safetensors directamente)");
     }
+    if (!(await isGgufFile(file))) {
+      throw new Error(
+        "El archivo no empieza por «GGUF»: está corrupto o no es un modelo de llama.cpp. " +
+          "Vuelve a descargarlo (si pesa menos de lo esperado, se cortó la descarga).",
+      );
+    }
 
     const base = slugify(path.basename(file, path.extname(file))) || "model";
     let id = base;
@@ -158,6 +223,7 @@ export class RuntimeManager {
       file: path.basename(file),
       context: input.context ?? 8192,
       filePath: file,
+      sizeBytes: info.size,
     };
     this.store.upsert(model);
     this.emit({ type: "model", model: { ...model, downloaded: true } });
@@ -200,5 +266,20 @@ export class RuntimeManager {
   setBinaryPath(binaryPath: string | undefined): void {
     this.supervisor.setBinaryPath(binaryPath);
     this.emit({ type: "status", status: this.supervisor.status });
+  }
+}
+
+/** GGUF files start with the ASCII magic `GGUF`. */
+export async function isGgufFile(file: string): Promise<boolean> {
+  let fh: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    fh = await open(file, "r");
+    const head = Buffer.alloc(4);
+    const { bytesRead } = await fh.read(head, 0, 4, 0);
+    return bytesRead === 4 && head.toString("latin1") === "GGUF";
+  } catch {
+    return false;
+  } finally {
+    await fh?.close().catch(() => undefined);
   }
 }

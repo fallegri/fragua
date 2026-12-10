@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync } from "node:fs";
 import path from "node:path";
 import type { LocalModel } from "./types.js";
 
@@ -29,11 +29,27 @@ export class ModelStore {
 
   list(): LocalModel[] {
     return this.models.map((m) => {
-      const downloaded = existsSync(modelFile(this.home, m));
+      const file = modelFile(this.home, m);
+      const exists = existsSync(file);
+      let sizeOk = true;
+      let actual = 0;
+      // Downloaded models have a known size: a short file is a truncated
+      // download, not a usable model.
+      if (exists && !m.filePath && m.sizeBytes) {
+        try {
+          actual = statSync(file).size;
+          sizeOk = actual === m.sizeBytes;
+        } catch {
+          sizeOk = false;
+        }
+      }
       return {
         ...m,
-        downloaded,
-        missing: Boolean(m.filePath) && !downloaded,
+        downloaded: exists && sizeOk,
+        missing: Boolean(m.filePath) && !exists,
+        error: sizeOk
+          ? m.error
+          : `Archivo incompleto: ${actual} de ${m.sizeBytes} bytes`,
       };
     });
   }

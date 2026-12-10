@@ -1,8 +1,16 @@
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createTools, toolMap, type ToolContext } from "@codeai/core";
-import { LlamaSupervisor, RuntimeManager } from "@codeai/runtime";
+import {
+  LlamaSupervisor,
+  ModelStore,
+  RuntimeManager,
+  downloadFile,
+  modelsDir,
+} from "@codeai/runtime";
 
 const dir = await mkdtemp(path.join(tmpdir(), "codeai-smoke-"));
 const tools = toolMap(createTools());
@@ -79,7 +87,7 @@ check("runtime: setBinaryPath en caliente", supervisor.resolveBinary() === custo
 const rtHome = await mkdtemp(path.join(tmpdir(), "codeai-rt-"));
 const manager = new RuntimeManager({ home: rtHome });
 const gguf = path.join(rtHome, "my-model.gguf");
-await writeFile(gguf, "fake-weights");
+await writeFile(gguf, Buffer.from("GGUF\0\0\0\0"));
 const imported = await manager.importModel({ path: gguf });
 check("runtime: importa GGUF existente", imported.filePath === gguf, imported.id);
 check("runtime: el import aparece descargado", manager.get(imported.id)?.downloaded === true);
@@ -87,6 +95,51 @@ check(
   "runtime: no duplica ids al importar",
   (await manager.importModel({ path: gguf })).id !== imported.id,
 );
+
+const fakeGguf = path.join(rtHome, "not-a-model.gguf");
+await writeFile(fakeGguf, "esto no es un gguf");
+const badMagic = await manager
+  .importModel({ path: fakeGguf })
+  .then(() => null)
+  .catch((err: Error) => err);
+check("runtime: import valida la cabecera GGUF", badMagic instanceof Error, badMagic?.message ?? "");
+
+// Un archivo más pequeño que el tamaño esperado es una descarga truncada.
+const truncated = path.join(modelsDir(rtHome), "trunc", "trunc.gguf");
+await mkdir(path.dirname(truncated), { recursive: true });
+await writeFile(truncated, "GGUF");
+const store = new ModelStore(rtHome);
+store.upsert({
+  id: "trunc",
+  label: "truncado",
+  repo: "local",
+  file: "trunc.gguf",
+  context: 4096,
+  sizeBytes: 1000,
+});
+const listed = store.list().find((m) => m.id === "trunc");
+check("runtime: detecta archivo incompleto", listed?.downloaded === false, listed?.error ?? "");
+
+// El stream puede terminar "bien" con menos bytes que content-length.
+const http = createServer((_req, res) => {
+  res.writeHead(200, { "content-length": "1000" });
+  res.end("corto");
+});
+await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve));
+const port = (http.address() as AddressInfo).port;
+const short = path.join(rtHome, "short.bin");
+const shortErr = await downloadFile(
+  `http://127.0.0.1:${port}/x`,
+  short,
+  () => {},
+  undefined,
+  undefined,
+  1000,
+)
+  .then(() => null)
+  .catch((err: Error) => err);
+check("runtime: detecta descarga truncada", shortErr instanceof Error, shortErr?.message ?? "");
+http.close();
 
 const notGguf = path.join(rtHome, "model.bin");
 await writeFile(notGguf, "x");
