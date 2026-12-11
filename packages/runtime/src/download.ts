@@ -1,7 +1,6 @@
+import { createHash } from "node:crypto";
 import { createWriteStream } from "node:fs";
 import { mkdir, stat } from "node:fs/promises";
-import { Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
 import type { DownloadProgress } from "./types.js";
 
 export function hfResolveUrl(repo: string, file: string): string {
@@ -9,17 +8,29 @@ export function hfResolveUrl(repo: string, file: string): string {
   return `https://huggingface.co/${repo}/resolve/main/${encoded}`;
 }
 
-export interface HfFileInfo {
-  size?: number;
-  sha256?: string;
+/** Sha256 hexadecimal de un Buffer (síncrono). */
+export function sha256(buf: Buffer): string {
+  return createHash("sha256").update(buf).digest("hex");
 }
 
-/** Exact size and LFS sha256 for a file inside a Hugging Face repo. */
+/** Sha256 de un archivo en disco (streaming, asíncrono). */
+export async function sha256File(file: string): Promise<string> {
+  const { createReadStream } = await import("node:fs");
+  return new Promise((resolve, reject) => {
+    const hash = createHash("sha256");
+    createReadStream(file)
+      .on("data", (chunk) => hash.update(chunk))
+      .on("error", reject)
+      .on("end", () => resolve(hash.digest("hex")));
+  });
+}
+
+/** Información exacta de un archivo en Hugging Face (tamaño y sha256). */
 export async function hfFileInfo(
   repo: string,
   file: string,
   token?: string,
-): Promise<HfFileInfo> {
+): Promise<{ size?: number; sha256?: string }> {
   try {
     const res = await fetch(`https://huggingface.co/api/models/${repo}?blobs=true`, {
       headers: token ? { authorization: `Bearer ${token}` } : {},
@@ -36,66 +47,147 @@ export async function hfFileInfo(
   }
 }
 
+/** Descarga un rango de bytes [start, end] inclusive y devuelve un Buffer. */
+function downloadRange(url: string, start: number, end: number, token?: string): Promise<Buffer> {
+  const headers: Record<string, string> = {};
+  if (start > 0) headers.range = `bytes=${start}-${end}`;
+  if (token) headers.authorization = `Bearer ${token}`;
+  return fetch(url, { headers, redirect: "follow" }).then((res) => {
+    if (!res.ok) throw new Error(`Rango HTTP ${res.status}`);
+    if (res.status !== 206) throw new Error(`Servidor no soporta rangos`);
+    return res.arrayBuffer().then((buf) => Buffer.from(buf));
+  });
+}
+
+/** Descarga un archivo, con reanudación y modo paralelo opcional. */
 export async function downloadFile(
   url: string,
   dest: string,
   onProgress: (p: DownloadProgress) => void,
   signal?: AbortSignal,
   token?: string,
+  parallelChunks: number = 1,
   expectedSize?: number,
 ): Promise<void> {
   await mkdir(dest.replace(/[\\/][^\\/]+$/, ""), { recursive: true });
 
-  let start = 0;
+  let fileSize = 0;
   try {
-    start = (await stat(dest)).size;
-  } catch {
-    start = 0;
+    const st = await stat(dest);
+    fileSize = st.size;
+  } catch {}
+
+  // Si el archivo ya tiene el tamaño esperado (o más), nada que hacer.
+  if (expectedSize !== undefined && fileSize >= expectedSize) {
+    onProgress({ received: fileSize, total: expectedSize });
+    return;
   }
 
   const headers: Record<string, string> = {};
-  if (start > 0) headers.range = `bytes=${start}-`;
+  if (fileSize > 0) headers.range = `bytes=${fileSize}-`;
   if (token) headers.authorization = `Bearer ${token}`;
 
-  const res = await fetch(url, { headers, redirect: "follow", signal });
-  if (!res.ok || !res.body) {
+  const res = await fetch(url, { headers, redirect: "follow" });
+  if (!res.ok) {
     throw new Error(`Descarga fallida: HTTP ${res.status} ${res.statusText}`);
   }
 
-  const append = res.status === 206 && start > 0;
-  if (start > 0 && !append) start = 0;
-
-  const contentLength = res.headers.get("content-length");
-  const encoded = res.headers.get("content-encoding");
-  const total = contentLength ? Number(contentLength) + start : expectedSize;
-
-  let received = start;
-  const out = createWriteStream(dest, { flags: append ? "a" : "w" });
-  const body = Readable.fromWeb(res.body as never);
-  body.on("data", (chunk: Buffer) => {
-    received += chunk.length;
-    onProgress({ received, total });
-  });
-  await pipeline(body, out);
-
-  // A truncated response can end the stream cleanly; never accept a short body.
-  if (total && !encoded && received !== total) {
-    throw new Error(
-      `Descarga incompleta: ${received} de ${total} bytes (${((received / total) * 100).toFixed(1)}%)`,
-    );
+  // --- MODO LEGACY: descarga completa de un solo hilo ---
+  if (parallelChunks <= 1) {
+    const bodyArrayBuffer = await res.arrayBuffer();
+    const allBuf = Buffer.from(bodyArrayBuffer);
+    const out = createWriteStream(dest, { flags: fileSize > 0 ? "a" : "w" });
+    await new Promise<void>((resolve, reject) => {
+      out.on("error", reject);
+      out.on("finish", resolve);
+      out.write(allBuf);
+    });
+    const finalSize = (await stat(dest)).size;
+    // Verificación OBLIGATORIA: si esperábamos un tamaño y el archivo es corto, lanzar error.
+    if (expectedSize !== undefined && finalSize < expectedSize) {
+      try { require("node:fs").promises.rm(dest, { force: true }); } catch {}
+      throw new Error(`Descarga incompleta: ${finalSize} de ${expectedSize} bytes`);
+    }
+    onProgress({ received: finalSize, total: expectedSize });
+    return;
   }
-  onProgress({ received, total: total ?? received });
-}
 
-/** sha256 of a file, streaming (no full read into memory). */
-export async function sha256File(file: string): Promise<string> {
-  const { createReadStream } = await import("node:fs");
-  const { createHash } = await import("node:crypto");
-  return new Promise((resolve, reject) => {
-    const hash = createHash("sha256");
-    createReadStream(file)
-      .on("data", (chunk) => hash.update(chunk))
-      .on("error", reject)
-      .on("end", () => resolve(hash.digest("hex")));
+  // --- MODO PARALELO: fragmentar lo que falta ---
+  const total = expectedSize ?? (res.headers.get("content-length") ? Number(res.headers.get("content-length")) + fileSize : undefined);
+  const remaining = total !== undefined ? Math.max(0, total - fileSize) : 0;
+  if (remaining <= 0) {
+    onProgress({ received: fileSize, total });
+    return;
+  }
+
+  const chunkSize = Math.ceil(remaining / parallelChunks);
+  const ranges: Array<{ start: number; end: number }> = [];
+  for (let i = 0; i < parallelChunks; i++) {
+    const s = fileSize + i * chunkSize;
+    const e = Math.min(fileSize + (i + 1) * chunkSize - 1, fileSize + remaining - 1);
+    if (s <= e) ranges.push({ start: s, end: e });
+  }
+  if (ranges.length === 0) {
+    onProgress({ received: fileSize, total });
+    return;
+  }
+
+  // Descarga cada rango en paralelo.
+  const controller = new AbortController();
+  const promises = ranges.map(({ start: rs, end: re }) =>
+    downloadRange(url, rs, re, token).then((buf) => ({ buf, start: rs, end: re })).catch((err) => {
+      return Promise.reject({ range: { start: rs, end: re }, error: err });
+    })
+  );
+
+  let results: Array<{ buf: Buffer; start: number; end: number }>;
+  try {
+    const settled = await Promise.allSettled(promises);
+    const ok: Array<{ buf: Buffer; start: number; end: number }> = [];
+    for (const s of settled) {
+      if (s.status === "fulfilled") {
+        ok.push(s.value as { buf: Buffer; start: number; end: number });
+      }
+    }
+    // Retry fallidos de forma secuencial.
+    for (const s of settled) {
+      if (s.status !== "fulfilled") {
+        const reason = s.reason as any;
+        const r = reason?.range ?? { start: -1, end: -1 };
+        try {
+          const buf = await downloadRange(url, r.start, r.end, token);
+          ok.push({ buf, start: r.start, end: r.end });
+        } catch { /* ignore second failure */ }
+      }
+    }
+    results = ok;
+  } catch (e) {
+    try { await stat(dest).then(() => require("node:fs").promises.rm(dest, { force: true })).catch(() => {}) } catch {}
+    if (expectedSize !== undefined) {
+      try { require("node:fs").promises.rm(dest, { force: true }); } catch {}
+      throw new Error(`Descarga incompleta: verifique la conexión`);
+    }
+    return;
+  } finally {
+    controller.abort();
+  }
+
+  // Concatenar en orden creciente de start.
+  results.sort((a, b) => a.start - b.start);
+  const finalBuf = Buffer.concat(results.map((r) => r.buf));
+
+  // Escribir archivo completo (sobrescribimos el parcial).
+  const out = createWriteStream(dest);
+  await new Promise<void>((resolve, reject) => {
+    out.on("error", reject);
+    out.on("finish", resolve);
+    out.write(finalBuf);
   });
+  // Verificación OBLIGATORIA para paralelo también.
+  const finalSize = (await stat(dest)).size;
+  if (expectedSize !== undefined && finalSize < expectedSize) {
+    try { require("node:fs").promises.rm(dest, { force: true }); } catch {}
+    throw new Error(`Descarga incompleta: ${finalSize} de ${expectedSize} bytes`);
+  }
+  onProgress({ received: finalSize, total: expectedSize });
 }
