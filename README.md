@@ -124,6 +124,7 @@ npm run build:web    # UI estática; el server la sirve en :7317
 | M3 · UI web | ✅ |
 | M4 · repo map + git + evals | ⏳ |
 | M5 · empaquetado Tauri | ⏳ |
+| F1 · equipo en LAN (auth, proyectos y miembros) | ✅ |
 
 ## Notas
 
@@ -131,3 +132,7 @@ npm run build:web    # UI estática; el server la sirve en :7317
 - El workspace por defecto es el directorio desde el que arranca el server.
 - El `run_bash` no está enjaulado: ejecuta en el workspace pero con los permisos
   del usuario. Requiere aprobación en modo build.
+
+## Licencia
+
+[MIT](LICENSE) © 2026 fallegri
