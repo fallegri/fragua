@@ -338,6 +338,24 @@ export default function App() {
     try {
       await api.loadModel(id);
       setShowModels(false);
+
+      // `load` responde 202 y arranca en segundo plano: esperamos a que el
+      // runtime esté listo y entonces seleccionamos el modelo local. Sin esto
+      // el chat seguía usando el modelo anterior (p. ej. un ollama inexistente).
+      const ref = `local/${id}`;
+      const deadline = Date.now() + 90_000;
+      while (Date.now() < deadline) {
+        const res = await api.models();
+        setRuntime(res.runtime);
+        setLocalModels(res.local);
+        setAllModels(res.models);
+        if (res.runtime.state === "error") break;
+        if (res.runtime.state === "ready") {
+          if (res.runtime.modelId === id) await changeModel(ref);
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
     } catch (err) {
       setPanelError((err as Error).message);
     }

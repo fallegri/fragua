@@ -57,7 +57,7 @@ export class OpenAIProvider implements Provider {
     if (!res.ok || !res.body) {
       const detail = await res.text().catch(() => "");
       throw new Error(
-        `${this.id}: HTTP ${res.status} ${res.statusText} — ${detail.slice(0, 600)}`,
+        describeHttpError(this.id, res.status, res.statusText, detail, model),
       );
     }
 
@@ -121,6 +121,26 @@ export class OpenAIProvider implements Provider {
     }
     yield { type: "done", usage };
   }
+}
+
+/** Mensaje legible; los 404 suelen significar "el modelo no está instalado". */
+function describeHttpError(
+  provider: string,
+  status: number,
+  statusText: string,
+  detail: string,
+  model: string,
+): string {
+  const missing =
+    status === 404 ||
+    /model .*not found|no such model|does not exist|model_not_found/i.test(detail);
+  if (missing) {
+    return (
+      `${provider}: el modelo "${model}" no está disponible en ese proveedor. ` +
+      `Instálalo/descárgalo allí, o elige otro modelo (por ejemplo uno local ya cargado).`
+    );
+  }
+  return `${provider}: HTTP ${status} ${statusText} — ${detail.slice(0, 600)}`;
 }
 
 function toOpenAIMessages(
