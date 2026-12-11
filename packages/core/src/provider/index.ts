@@ -1,6 +1,7 @@
 import type { ModelInfo, Provider } from "../types.js";
 import { type AppConfig, providerKey } from "../config.js";
 import { AnthropicProvider } from "./anthropic.js";
+import { ClaudeMCPProvider } from "./claude-mcp.js";
 import { OpenAIProvider } from "./openai.js";
 
 export class Registry {
@@ -59,6 +60,9 @@ export function buildRegistry(config: AppConfig): Registry {
     if (p.kind === "anthropic") {
       if (!key) continue;
       registry.add(new AnthropicProvider(p.id, p.baseURL, key), p.models);
+    } else if (p.kind === "claude-mcp") {
+      // Keyless or with API key, connects to Anthropic-compatible MCP endpoint
+      registry.add(new ClaudeMCPProvider(p.id, p.baseURL, key), p.models);
     } else {
       // Keyless OpenAI-compatible endpoints are local runtimes (Ollama,
       // llama-server, mocks); hosted ones need a key.

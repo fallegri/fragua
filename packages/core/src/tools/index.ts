@@ -2,6 +2,7 @@ import type { ToolDef } from "../types.js";
 import { editFileTool, listDirTool, readFileTool, writeFileTool } from "./fs.js";
 import { globTool, grepTool } from "./search.js";
 import { bashTool } from "./shell.js";
+import { gitStatusTool, gitLogTool, gitDiffTool, gitBranchTool } from "./git.js";
 
 export function createTools(): ToolDef[] {
   return [
@@ -12,6 +13,10 @@ export function createTools(): ToolDef[] {
     globTool,
     grepTool,
     bashTool,
+    gitStatusTool,
+    gitLogTool,
+    gitDiffTool,
+    gitBranchTool,
   ];
 }
 
