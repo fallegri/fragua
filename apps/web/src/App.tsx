@@ -1,16 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, streamChat } from "./api.js";
+import { AuthScreen } from "./components/AuthScreen.js";
 import { Chat } from "./components/Chat.js";
+import { MembersPanel } from "./components/MembersPanel.js";
 import { ModelsPanel } from "./components/ModelsPanel.js";
 import { Sidebar } from "./components/Sidebar.js";
 import type {
   AgentEvent,
+  AuthState,
   ChatMessage,
+  HardwareReport,
   Info,
   Item,
   LocalModel,
   Mode,
   ModelInfo,
+  Project,
+  ProjectMember,
+  ProjectRole,
   RuntimeEvent,
   RuntimeStatus,
   Session,
@@ -39,6 +46,14 @@ export default function App() {
   const [input, setInput] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [panelError, setPanelError] = useState<string | null>(null);
+  const [hardware, setHardware] = useState<HardwareReport | null>(null);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [auth, setAuth] = useState<AuthState | null>(null);
+  const [anon, setAnon] = useState(false);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [project, setProject] = useState<Project | null>(null);
+  const [members, setMembers] = useState<ProjectMember[]>([]);
+  const [showMembers, setShowMembers] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
   const refreshSessions = useCallback(async () => {
@@ -54,16 +69,25 @@ export default function App() {
     setInfo(next);
   }, []);
 
+  const active = Boolean(auth?.user) || anon;
+
+  const loadProjects = useCallback(async () => {
+    try {
+      const { projects: list } = await api.projects();
+      setProjects(list);
+      setProject((prev) => {
+        if (prev && list.some((p) => p.id === prev.id)) return prev;
+        return list[0] ?? null;
+      });
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }, []);
+
   useEffect(() => {
     void (async () => {
       try {
-        const [i, m, s] = await Promise.all([api.info(), api.models(), api.sessions()]);
-        setInfo(i);
-        setRuntime(i.runtime);
-        setModel(i.defaultModel);
-        setAllModels(m.models);
-        setLocalModels(m.local);
-        setSessions(s.sessions);
+        setAuth(await api.me());
       } catch (err) {
         setError((err as Error).message);
       }
@@ -71,6 +95,25 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!active) return;
+    void (async () => {
+      try {
+        const [i, m, s] = await Promise.all([api.info(), api.models(), api.sessions()]);
+        setInfo(i);
+        setRuntime(i.runtime);
+        setModel((prev) => prev || i.defaultModel);
+        setAllModels(m.models);
+        setLocalModels(m.local);
+        setSessions(s.sessions);
+        await loadProjects();
+      } catch (err) {
+        setError((err as Error).message);
+      }
+    })();
+  }, [active, loadProjects]);
+
+  useEffect(() => {
+    if (!active) return;
     const source = new EventSource("/api/models/events");
     source.onmessage = (message) => {
       let event: RuntimeEvent;
@@ -95,7 +138,25 @@ export default function App() {
       }
     };
     return () => source.close();
-  }, [refreshModels]);
+  }, [active, refreshModels]);
+
+  useEffect(() => {
+    if (!project) {
+      setMembers([]);
+      return;
+    }
+    void (async () => {
+      try {
+        const res = await api.getProject(project.id);
+        setMembers(res.members);
+        setProject((prev) =>
+          prev && prev.id === res.project.id ? { ...prev, role: res.role ?? undefined } : prev,
+        );
+      } catch (err) {
+        setError((err as Error).message);
+      }
+    })();
+  }, [project?.id]);
 
   const openSession = useCallback(async (id: string) => {
     const { session, messages } = await api.getSession(id);
@@ -282,6 +343,72 @@ export default function App() {
     }
   };
 
+  const analyzeHardware = async () => {
+    setAnalyzing(true);
+    setPanelError(null);
+    try {
+      setHardware(await api.hardware());
+    } catch (err) {
+      setPanelError((err as Error).message);
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  const createProject = async () => {
+    const value = window.prompt("Nombre del proyecto");
+    if (!value?.trim()) return;
+    try {
+      const { project: created } = await api.createProject(value.trim());
+      const withRole: Project = { ...created, role: "owner" };
+      setProjects((prev) => [withRole, ...prev]);
+      setProject(withRole);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
+  const addMember = async (email: string, role: ProjectRole) => {
+    if (!project) return;
+    const { members: next } = await api.addMember(project.id, email, role);
+    setMembers(next);
+  };
+
+  const removeMember = async (userId: string) => {
+    if (!project) return;
+    const { members: next } = await api.removeMember(project.id, userId);
+    setMembers(next);
+  };
+
+  const logout = async () => {
+    await api.logout().catch(() => undefined);
+    setAuth({ user: null, bootstrap: false });
+    setAnon(false);
+    setProjects([]);
+    setProject(null);
+    setMembers([]);
+    setCurrent(null);
+    setItems([]);
+    setSessions([]);
+  };
+
+  if (!auth) {
+    return <div className="boot">Cargando…</div>;
+  }
+
+  if (!active) {
+    return (
+      <AuthScreen
+        bootstrap={auth.bootstrap}
+        onAuthed={(user) => {
+          setAuth({ ...auth, user });
+          setAnon(false);
+        }}
+        onContinueLocal={() => setAnon(true)}
+      />
+    );
+  }
+
   const providers = groupByProvider(allModels);
 
   return (
@@ -309,6 +436,46 @@ export default function App() {
           </div>
 
           <div className="controls">
+            {auth.user ? (
+              <div className="proj-bar">
+                <select
+                  className="select compact"
+                  value={project?.id ?? ""}
+                  onChange={(e) =>
+                    setProject(projects.find((p) => p.id === e.target.value) ?? null)
+                  }
+                  title="Proyecto"
+                >
+                  {projects.length === 0 && <option value="">(sin proyecto)</option>}
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+                <button className="btn small" onClick={() => void createProject()}>
+                  + Proyecto
+                </button>
+                {project && (
+                  <button
+                    className="btn small ghost"
+                    onClick={() => setShowMembers(true)}
+                  >
+                    Miembros
+                  </button>
+                )}
+                <button
+                  className="btn small ghost"
+                  onClick={() => void logout()}
+                  title="Cerrar sesión"
+                >
+                  {auth.user.name} · Salir
+                </button>
+              </div>
+            ) : (
+              <span className="pill">modo local</span>
+            )}
+
             <div className="segmented">
               <button
                 className={mode === "plan" ? "active" : ""}
@@ -348,7 +515,7 @@ export default function App() {
         {allModels.length === 0 && (
           <div className="notice">
             Sin modelos disponibles: añade una API key en{" "}
-            <code>%APPDATA%\codeAI\config.json</code> o carga un modelo local en{" "}
+            <code>%APPDATA%\fragua\config.json</code> o carga un modelo local en{" "}
             <strong>Modelos locales</strong>.
           </div>
         )}
@@ -424,6 +591,9 @@ export default function App() {
         logs={logs}
         error={panelError}
         onDismissError={() => setPanelError(null)}
+        hardware={hardware}
+        analyzing={analyzing}
+        onAnalyze={() => void analyzeHardware()}
         onDownload={(id) => {
           setPanelError(null);
           void api.downloadModel(id).catch((err) => setPanelError((err as Error).message));
@@ -444,6 +614,18 @@ export default function App() {
         onImport={(path) => void importModel(path)}
         onInstall={(backend) => void installBinary(backend)}
       />
+
+      {project && (
+        <MembersPanel
+          open={showMembers}
+          projectName={project.name}
+          role={project.role ?? null}
+          members={members}
+          onClose={() => setShowMembers(false)}
+          onAdd={addMember}
+          onRemove={removeMember}
+        />
+      )}
     </div>
   );
 }

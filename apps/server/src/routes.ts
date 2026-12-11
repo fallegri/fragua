@@ -1,16 +1,33 @@
 import { promises as fsp } from "node:fs";
 import type { Dirent } from "node:fs";
 import path from "node:path";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
+import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { streamSSE } from "hono/streaming";
-import { buildSystemPrompt, homeDir, runAgent, type Mode, type ToolCall } from "@codeai/core";
-import { installLlamaServer } from "@codeai/runtime";
+import {
+  buildSystemPrompt,
+  homeDir,
+  runAgent,
+  hashPassword,
+  verifyPassword,
+  signToken,
+  verifyToken,
+  SESSION_COOKIE,
+  SESSION_TTL_MS,
+  type Mode,
+  type ProjectRole,
+  type TeamUser,
+  type ToolCall,
+} from "@fragua/core";
+import { installLlamaServer, buildReport, detectHardware } from "@fragua/runtime";
 import { Run } from "./runs.js";
 import type { AppState } from "./state.js";
 
+type Env = { Variables: { user?: TeamUser } };
+
 export function createApp(state: AppState) {
-  const app = new Hono();
+  const app = new Hono<Env>();
 
   app.use("/api/*", cors());
   app.onError((err, c) => {
@@ -18,9 +35,184 @@ export function createApp(state: AppState) {
     return c.json({ error: err.message }, 500);
   });
 
+  // --- Sesión --------------------------------------------------------------
+
+  const sessionCookie = {
+    httpOnly: true,
+    sameSite: "Lax" as const,
+    path: "/",
+    maxAge: Math.floor(SESSION_TTL_MS / 1000),
+  };
+
+  function issueSession(c: Context<Env>, userId: string): void {
+    const token = signToken(
+      {
+        sub: userId,
+        exp: Date.now() + SESSION_TTL_MS,
+        ver: state.team.tokenVersion(userId),
+      },
+      state.authSecret,
+    );
+    setCookie(c, SESSION_COOKIE, token, sessionCookie);
+  }
+
+  function currentUser(c: Context<Env>): TeamUser | undefined {
+    const token = getCookie(c, SESSION_COOKIE);
+    if (!token) return undefined;
+    const payload = verifyToken(token, state.authSecret);
+    if (!payload) return undefined;
+    const user = state.team.getUser(payload.sub);
+    if (!user) return undefined;
+    if ((payload.ver ?? 0) !== state.team.tokenVersion(user.id)) return undefined;
+    return user;
+  }
+
+  // Con al menos un usuario registrado, la API exige sesión. Sin usuarios se
+  // mantiene el modo local actual (bootstrap).
+  app.use("/api/*", async (c, next) => {
+    if (c.req.path.startsWith("/api/auth/")) return next();
+    if (!state.team.hasUsers()) return next();
+    const user = currentUser(c);
+    if (!user) return c.json({ error: "no autenticado" }, 401);
+    c.set("user", user);
+    await next();
+  });
+
+  // --- Auth ----------------------------------------------------------------
+
+  app.post("/api/auth/register", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      email?: string;
+      name?: string;
+      password?: string;
+    };
+    const email = (body.email ?? "").trim().toLowerCase();
+    const password = body.password ?? "";
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+      return c.json({ error: "email inválido" }, 400);
+    }
+    if (password.length < 8) {
+      return c.json({ error: "la contraseña debe tener al menos 8 caracteres" }, 400);
+    }
+    if (state.team.getUserByEmail(email)) {
+      return c.json({ error: "email ya registrado" }, 409);
+    }
+    const user = state.team.createUser({
+      email,
+      name: body.name ?? "",
+      passwordHash: hashPassword(password),
+    });
+    issueSession(c, user.id);
+    return c.json({ user }, 201);
+  });
+
+  app.post("/api/auth/login", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      email?: string;
+      password?: string;
+    };
+    const record = state.team.getUserByEmail((body.email ?? "").trim());
+    if (!record || !verifyPassword(body.password ?? "", record.passwordHash)) {
+      return c.json({ error: "credenciales inválidas" }, 401);
+    }
+    issueSession(c, record.id);
+    const user: TeamUser = {
+      id: record.id,
+      email: record.email,
+      name: record.name,
+      created: record.created,
+    };
+    return c.json({ user });
+  });
+
+  app.post("/api/auth/logout", (c) => {
+    const user = currentUser(c);
+    if (user) state.team.bumpTokenVersion(user.id);
+    deleteCookie(c, SESSION_COOKIE, { path: "/" });
+    return c.json({ ok: true });
+  });
+
+  app.get("/api/auth/me", (c) => {
+    const user = currentUser(c);
+    return c.json({ user: user ?? null, bootstrap: !state.team.hasUsers() });
+  });
+
+  // --- Proyectos -----------------------------------------------------------
+
+  app.get("/api/projects", (c) => {
+    const user = c.get("user");
+    if (!user) return c.json({ projects: [] });
+    return c.json({ projects: state.team.listProjectsForUser(user.id) });
+  });
+
+  app.post("/api/projects", async (c) => {
+    const user = c.get("user");
+    if (!user) return c.json({ error: "necesitas una cuenta para crear proyectos" }, 401);
+    const body = (await c.req.json().catch(() => ({}))) as { name?: string };
+    const name = (body.name ?? "").trim();
+    if (!name) return c.json({ error: "falta el nombre del proyecto" }, 400);
+    const project = state.team.createProject(name, user.id);
+    return c.json({ project }, 201);
+  });
+
+  app.get("/api/projects/:id", (c) => {
+    const user = c.get("user");
+    const project = state.team.getProject(c.req.param("id"));
+    if (!project) return c.json({ error: "proyecto no encontrado" }, 404);
+    const membership = user
+      ? state.team.getMembership(project.id, user.id)
+      : undefined;
+    if (user && !membership) return c.json({ error: "sin acceso" }, 403);
+    return c.json({
+      project,
+      role: membership?.role ?? null,
+      members: state.team.listMembers(project.id),
+    });
+  });
+
+  app.post("/api/projects/:id/members", async (c) => {
+    const user = c.get("user");
+    const projectId = c.req.param("id");
+    const project = state.team.getProject(projectId);
+    if (!project) return c.json({ error: "proyecto no encontrado" }, 404);
+    const membership = user
+      ? state.team.getMembership(projectId, user.id)
+      : undefined;
+    if (!membership || (membership.role !== "owner" && membership.role !== "admin")) {
+      return c.json({ error: "sin permiso" }, 403);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      email?: string;
+      role?: ProjectRole;
+    };
+    const target = state.team.getUserByEmail((body.email ?? "").trim());
+    if (!target) return c.json({ error: "usuario no encontrado" }, 404);
+    const role: ProjectRole = body.role === "admin" ? "admin" : "member";
+    state.team.addMember(projectId, target.id, role);
+    return c.json({ members: state.team.listMembers(projectId) });
+  });
+
+  app.delete("/api/projects/:id/members/:userId", (c) => {
+    const user = c.get("user");
+    const projectId = c.req.param("id");
+    const targetId = c.req.param("userId");
+    const membership = user
+      ? state.team.getMembership(projectId, user.id)
+      : undefined;
+    if (!membership || (membership.role !== "owner" && membership.role !== "admin")) {
+      return c.json({ error: "sin permiso" }, 403);
+    }
+    const project = state.team.getProject(projectId);
+    if (project?.ownerId === targetId) {
+      return c.json({ error: "no se puede quitar al owner" }, 400);
+    }
+    state.team.removeMember(projectId, targetId);
+    return c.json({ members: state.team.listMembers(projectId) });
+  });
+
   app.get("/api/info", (c) =>
     c.json({
-      name: "codeAI",
+      name: "Fragua",
       version: "0.1.0",
       workspace: state.config.workspace,
       defaultModel: state.config.defaultModel,
@@ -37,6 +229,14 @@ export function createApp(state: AppState) {
       runtime: state.runtime.status(),
     }),
   );
+
+  app.get("/api/hardware", async (c) => {
+    const profile = await detectHardware({
+      binaryPath: state.runtime.supervisor.resolveBinary(),
+      home: homeDir(),
+    });
+    return c.json(buildReport(profile, state.runtime.list()));
+  });
 
   app.get("/api/models/events", (c) =>
     streamSSE(c, async (stream) => {

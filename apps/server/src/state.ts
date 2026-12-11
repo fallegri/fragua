@@ -4,21 +4,25 @@ import {
   homeDir,
   loadConfig,
   saveConfig,
+  loadOrCreateSecret,
   SessionStore,
+  TeamStore,
   buildRegistry,
   createTools,
   OpenAIProvider,
   type AppConfig,
   type Registry,
   type ToolDef,
-} from "@codeai/core";
-import { RuntimeManager, type RuntimeEvent } from "@codeai/runtime";
+} from "@fragua/core";
+import { RuntimeManager, type RuntimeEvent } from "@fragua/runtime";
 import type { Run } from "./runs.js";
 
 export class AppState {
   config: AppConfig;
   registry: Registry;
   sessions: SessionStore;
+  team: TeamStore;
+  authSecret: string;
   runtime: RuntimeManager;
   tools: ToolDef[];
   runs = new Map<string, Run>();
@@ -36,6 +40,8 @@ export class AppState {
 
     this.registry = buildRegistry(this.config);
     this.sessions = new SessionStore(path.join(homeDir(), "sessions.db"));
+    this.team = new TeamStore(path.join(homeDir(), "team.db"));
+    this.authSecret = loadOrCreateSecret(path.join(homeDir(), "auth.key"));
     this.tools = createTools();
     this.runtime = new RuntimeManager({
       home: homeDir(),
@@ -88,5 +94,18 @@ export class AppState {
     }
     saveConfig(this.config);
     return this.config;
+  }
+
+  close(): void {
+    try {
+      this.sessions.close();
+    } catch {
+      // ignore
+    }
+    try {
+      this.team.close();
+    } catch {
+      // ignore
+    }
   }
 }

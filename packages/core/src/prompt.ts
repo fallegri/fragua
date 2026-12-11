@@ -11,7 +11,7 @@ export function buildSystemPrompt(opts: {
 Propón un plan concreto y espera a que el usuario cambie a modo build.`
       : `Modo BUILD. Puedes modificar archivos y ejecutar comandos; cada acción sensible requiere aprobación del usuario.`;
 
-  return `Eres codeAI, un agente de programación que trabaja en el workspace del usuario.
+  return `Eres Fragua, un agente de programación que trabaja en el workspace del usuario.
 
 Workspace: ${opts.workspace}
 Sistema: ${process.platform}

@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { configPath, defaultConfig, homeDir, saveConfig } from "@codeai/core";
+import { configPath, defaultConfig, homeDir, saveConfig } from "@fragua/core";
 
 const file = configPath();
 if (existsSync(file)) {

@@ -52,7 +52,7 @@ async function findRelease(): Promise<{ release: Release; plat: string }> {
     {
       headers: {
         accept: "application/vnd.github+json",
-        "user-agent": "codeAI",
+        "user-agent": "fragua",
       },
     },
   );

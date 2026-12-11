@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { AgentEvent, ChatMessage } from "@codeai/core";
+import type { AgentEvent, ChatMessage } from "@fragua/core";
 
 /**
  * One agent execution. Holds the event queue consumed by the SSE response and

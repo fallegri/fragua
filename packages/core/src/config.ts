@@ -1,9 +1,9 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export interface ProviderConfig {
   id: string;
-  kind: "openai" | "anthropic";
+  kind: "openai" | "anthropic" | "claude-mcp";
   baseURL: string;
   apiKeyEnv?: string | null;
   apiKey?: string;
@@ -22,14 +22,38 @@ export interface AppConfig {
   workspace: string;
   autoApprove: boolean;
   systemExtra?: string;
+  /** Interfaz de escucha del servidor. `0.0.0.0` para LAN. */
+  host?: string;
   providers: ProviderConfig[];
   local: LocalConfig;
 }
 
+/** Lee `FRAGUA_<name>`, con compatibilidad para el antiguo `CODEAI_<name>`. */
+function env(name: string): string | undefined {
+  return process.env[`FRAGUA_${name}`] ?? process.env[`CODEAI_${name}`];
+}
+
+/**
+ * Directorio de datos. `FRAGUA_HOME` (o el antiguo `CODEAI_HOME`) lo sobrescribe.
+ *
+ * La primera vez tras el renombrado mueve `codeAI` → `fragua`, para conservar
+ * config, sesiones, usuarios y la clave de firma sin que el usuario haga nada.
+ */
 export function homeDir(): string {
-  if (process.env.CODEAI_HOME) return process.env.CODEAI_HOME;
+  const explicit = env("HOME");
+  if (explicit) return explicit;
   const base = process.env.APPDATA || process.env.HOME || process.cwd();
-  return join(base, "codeAI");
+  const target = join(base, "fragua");
+  const legacy = join(base, "codeAI");
+  if (!existsSync(target) && existsSync(legacy)) {
+    try {
+      renameSync(legacy, target);
+    } catch {
+      // Si falla (otro proceso lo tiene abierto) seguimos con el directorio
+      // nuevo y dejamos el antiguo intacto: nunca se pierde nada.
+    }
+  }
+  return target;
 }
 
 export function configPath(): string {
@@ -39,8 +63,9 @@ export function configPath(): string {
 export function defaultConfig(): AppConfig {
   return {
     defaultModel: "openai/gpt-4.1-mini",
-    workspace: process.env.CODEAI_WORKSPACE || process.cwd(),
+    workspace: env("WORKSPACE") || process.cwd(),
     autoApprove: false,
+    host: env("HOST") || "0.0.0.0",
     providers: [
       {
         id: "openai",
@@ -86,8 +111,8 @@ export function loadConfig(): AppConfig {
       ...raw,
       providers: raw.providers?.length ? raw.providers : base.providers,
       local: { ...base.local, ...(raw.local ?? {}) },
-      workspace: process.env.CODEAI_WORKSPACE || raw.workspace || base.workspace,
-      defaultModel: process.env.CODEAI_MODEL || raw.defaultModel || base.defaultModel,
+      workspace: env("WORKSPACE") || raw.workspace || base.workspace,
+      defaultModel: env("MODEL") || raw.defaultModel || base.defaultModel,
     };
   } catch (err) {
     console.error(`[config] no se pudo leer ${file}:`, (err as Error).message);

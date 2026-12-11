@@ -7,9 +7,9 @@ import { startMockLlm } from "./mock-llm.js";
 const LLM_PORT = 8899;
 const API_PORT = 7318;
 
-const home = await mkdtemp(path.join(tmpdir(), "codeai-api-home-"));
-const workspace = await mkdtemp(path.join(tmpdir(), "codeai-api-ws-"));
-process.env.CODEAI_HOME = home;
+const home = await mkdtemp(path.join(tmpdir(), "fragua-api-home-"));
+const workspace = await mkdtemp(path.join(tmpdir(), "fragua-api-ws-"));
+process.env.FRAGUA_HOME = home;
 await writeFile(
   path.join(home, "config.json"),
   JSON.stringify({

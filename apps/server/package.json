@@ -1,5 +1,5 @@
 {
-  "name": "@codeai/server",
+  "name": "@fragua/server",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -8,8 +8,8 @@
     "start": "tsx src/index.ts"
   },
   "dependencies": {
-    "@codeai/core": "*",
-    "@codeai/runtime": "*",
+    "@fragua/core": "*",
+    "@fragua/runtime": "*",
     "@hono/node-server": "^1.14.0",
     "hono": "^4.7.0"
   }

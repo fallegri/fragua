@@ -1,13 +1,19 @@
 import type {
   AgentEvent,
+  AuthState,
   ChatMessage,
+  HardwareReport,
   Info,
   LocalModel,
   Mode,
   ModelInfo,
+  Project,
+  ProjectMember,
+  ProjectRole,
   RuntimeStatus,
   Session,
   TreeNode,
+  User,
 } from "./types.js";
 
 async function json<T>(path: string, init?: RequestInit): Promise<T> {
@@ -24,6 +30,37 @@ async function json<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   info: () => json<Info>("/api/info"),
+  me: () => json<AuthState>("/api/auth/me"),
+  login: (email: string, password: string) =>
+    json<{ user: User }>("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ email, password }),
+    }),
+  register: (email: string, name: string, password: string) =>
+    json<{ user: User }>("/api/auth/register", {
+      method: "POST",
+      body: JSON.stringify({ email, name, password }),
+    }),
+  logout: () => json<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
+  projects: () => json<{ projects: Project[] }>("/api/projects"),
+  createProject: (name: string) =>
+    json<{ project: Project }>("/api/projects", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    }),
+  getProject: (id: string) =>
+    json<{ project: Project; role: ProjectRole | null; members: ProjectMember[] }>(
+      `/api/projects/${id}`,
+    ),
+  addMember: (id: string, email: string, role: ProjectRole = "member") =>
+    json<{ members: ProjectMember[] }>(`/api/projects/${id}/members`, {
+      method: "POST",
+      body: JSON.stringify({ email, role }),
+    }),
+  removeMember: (id: string, userId: string) =>
+    json<{ members: ProjectMember[] }>(`/api/projects/${id}/members/${userId}`, {
+      method: "DELETE",
+    }),
   models: () =>
     json<{ models: ModelInfo[]; local: LocalModel[]; runtime: RuntimeStatus }>(
       "/api/models",
@@ -66,6 +103,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ backend }),
     }),
+  hardware: () => json<HardwareReport>("/api/hardware"),
   approve: (runId: string, approvalId: string, approved: boolean) =>
     json<{ ok: boolean }>(`/api/runs/${runId}/approve`, {
       method: "POST",

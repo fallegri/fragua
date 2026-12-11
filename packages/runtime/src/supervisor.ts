@@ -34,7 +34,8 @@ export class LlamaSupervisor {
   }
 
   resolveBinary(): string | undefined {
-    const explicit = this.binaryPath || process.env.CODEAI_LLAMA_SERVER;
+    const explicit =
+      this.binaryPath || process.env.FRAGUA_LLAMA_SERVER || process.env.CODEAI_LLAMA_SERVER;
     if (explicit && existsSync(explicit)) return explicit;
     const name = process.platform === "win32" ? "llama-server.exe" : "llama-server";
     const flat = path.join(this.opts.home, "bin", name);
@@ -50,7 +51,7 @@ export class LlamaSupervisor {
     if (!binary) {
       throw new Error(
         "Falta llama-server: usa «Descargar llama.cpp» en Modelos locales " +
-          `(o define CODEAI_LLAMA_SERVER / colócalo en ${path.join(this.opts.home, "bin")}).`,
+          `(o define FRAGUA_LLAMA_SERVER / colócalo en ${path.join(this.opts.home, "bin")}).`,
       );
     }
     const file = modelFile(this.opts.home, model);

@@ -21,7 +21,7 @@ export function Chat({
     return (
       <div className="empty">
         <div className="empty-card">
-          <h1>codeAI</h1>
+          <h1>fragua</h1>
           <p className="muted">
             Agente local-first. Workspace: <code>{workspace || "…"}</code>
           </p>

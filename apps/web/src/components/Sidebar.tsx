@@ -27,7 +27,7 @@ export function Sidebar({
     <aside className="sidebar">
       <div className="brand">
         <span className="logo">⌘</span>
-        <span>codeAI</span>
+        <span>fragua</span>
         <span className="tag">local-first</span>
       </div>
 

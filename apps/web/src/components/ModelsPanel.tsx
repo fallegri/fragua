@@ -1,7 +1,8 @@
 import { useState } from "react";
-import type { LocalModel, RuntimeStatus } from "../types.js";
+import type { HardwareReport, LocalModel, RuntimeStatus } from "../types.js";
 
 type Backend = "auto" | "cuda" | "vulkan" | "cpu";
+type ProviderKind = "openai" | "anthropic" | "claude-mcp";
 
 export function ModelsPanel({
   open,
@@ -12,6 +13,9 @@ export function ModelsPanel({
   logs,
   error,
   onDismissError,
+  hardware,
+  analyzing,
+  onAnalyze,
   onDownload,
   onLoad,
   onUnload,
@@ -28,6 +32,9 @@ export function ModelsPanel({
   logs: string[];
   error: string | null;
   onDismissError: () => void;
+  hardware: HardwareReport | null;
+  analyzing: boolean;
+  onAnalyze: () => void;
   onDownload: (id: string) => void;
   onLoad: (id: string) => void;
   onUnload: () => void;
@@ -45,11 +52,23 @@ export function ModelsPanel({
 
   const pathReady = ggufPath.trim().toLowerCase().endsWith(".gguf");
 
+  const [provider, setProvider] = useState<ProviderKind>("openai");
+
   return (
     <div className="overlay" onClick={onClose}>
       <div className="drawer" onClick={(e) => e.stopPropagation()}>
         <header className="drawer-head">
           <h2>Modelos locales</h2>
+          <select
+            className="select tiny"
+            value={provider}
+            onChange={(e) => setProvider(e.target.value as ProviderKind)}
+            title="Proveedor de IA"
+          >
+            <option value="openai">OpenAI</option>
+            <option value="anthropic">Anthropic</option>
+            <option value="claude-mcp">Claude-MCP</option>
+          </select>
           <button className="icon-btn" onClick={onClose}>
             ×
           </button>
@@ -99,6 +118,9 @@ export function ModelsPanel({
             <button className="btn ghost" onClick={() => setShowLogs((v) => !v)}>
               {showLogs ? "Ocultar log" : "Ver log"}
             </button>
+            <button className="btn" disabled={analyzing} onClick={onAnalyze}>
+              {analyzing ? "Analizando…" : "Analizar hardware"}
+            </button>
           </div>
           <p className="muted small">
             En GTX 10xx, <code>vulkan</code> suele ser más estable que <code>cuda</code>.
@@ -108,6 +130,37 @@ export function ModelsPanel({
           )}
         </div>
 
+        {hardware && (
+          <div className="hw-card">
+            <div className="row">
+              <strong>Hardware detectado</strong>
+              <span className="muted small">{hardware.profile.os}</span>
+            </div>
+            {hardware.profile.gpus.length === 0 && (
+              <div className="muted small">sin GPU detectada</div>
+            )}
+            {hardware.profile.gpus.map((g) => (
+              <div key={g.backend} className="muted small">
+                <strong>{g.backend}</strong> · {g.name} · {(g.totalBytes / 2 ** 30).toFixed(1)} GB
+                VRAM ({((g.freeBytes / 2 ** 30) || 0).toFixed(1)} GB libres)
+              </div>
+            ))}
+            <div className="muted small">
+              {hardware.profile.cpu.model} · {hardware.profile.cpu.cores} hilos ·{" "}
+              {(hardware.profile.ramTotalBytes / 2 ** 30).toFixed(0)} GB RAM
+              {typeof hardware.profile.diskFreeBytes === "number"
+                ? ` · ${(hardware.profile.diskFreeBytes / 2 ** 30).toFixed(0)} GB libres en disco`
+                : ""}
+            </div>
+            <div className="hw-headline">{hardware.headline}</div>
+            {hardware.profile.notes.map((n) => (
+              <div key={n} className="muted small">
+                · {n}
+              </div>
+            ))}
+          </div>
+        )}
+
         <div className="model-list">
           {models.length === 0 && (
             <div className="muted small">Todavía no hay modelos importados.</div>
@@ -115,10 +168,35 @@ export function ModelsPanel({
           {models.map((m) => {
             const loaded = runtime?.state === "ready" && runtime.modelId === m.id;
             const progress = m.progress ?? 0;
+            const fit = hardware?.fits.find((f) => f.id === m.id);
             return (
               <div key={m.id} className="model-card">
                 <div className="model-info">
-                  <div className="model-name">{m.label}</div>
+                  <div className="model-name">
+                    <span>{m.label}</span>
+                    {fit && (
+                      <span
+                        className={`pill ${
+                          fit.vram === "full"
+                            ? "ok"
+                            : fit.vram === "partial"
+                              ? "warn"
+                              : fit.cpuOk
+                                ? ""
+                                : "bad"
+                        }`}
+                        title={fit.note}
+                      >
+                        {fit.vram === "full"
+                          ? "cabe en VRAM"
+                          : fit.vram === "partial"
+                            ? `~${Math.round(fit.maxContext / 1024)}k ctx`
+                            : fit.cpuOk
+                              ? "solo CPU"
+                              : "no cabe"}
+                      </span>
+                    )}
+                  </div>
                   <div className="muted small">
                     {m.repo === "local" ? "archivo local" : m.repo} · ctx {m.context}
                     {m.sizeBytes ? ` · ${(m.sizeBytes / 1e9).toFixed(1)} GB` : ""}

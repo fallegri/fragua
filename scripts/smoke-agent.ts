@@ -9,12 +9,12 @@ import {
   type AgentEvent,
   type ChatMessage,
   type Mode,
-} from "@codeai/core";
+} from "@fragua/core";
 import { startMockLlm } from "./mock-llm.js";
 
 const PORT = 8899;
 const server = await startMockLlm(PORT);
-const workspace = await mkdtemp(path.join(tmpdir(), "codeai-agent-"));
+const workspace = await mkdtemp(path.join(tmpdir(), "fragua-agent-"));
 const tools = createTools();
 
 let failures = 0;

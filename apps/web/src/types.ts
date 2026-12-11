@@ -85,6 +85,45 @@ export interface Info {
   binary: string | null;
 }
 
+export interface GpuInfo {
+  backend: string;
+  name: string;
+  totalBytes: number;
+  freeBytes: number;
+  source: "llama" | "nvidia-smi";
+}
+
+export interface HardwareProfile {
+  os: string;
+  cpu: { model: string; cores: number };
+  ramTotalBytes: number;
+  ramFreeBytes: number;
+  diskFreeBytes?: number;
+  gpus: GpuInfo[];
+  bestGpu?: GpuInfo;
+  vramBudgetBytes: number;
+  notes: string[];
+}
+
+export type FitLevel = "full" | "partial" | "no";
+
+export interface ModelFit {
+  id: string;
+  label: string;
+  sizeBytes: number;
+  context: number;
+  vram: FitLevel;
+  maxContext: number;
+  cpuOk: boolean;
+  note: string;
+}
+
+export interface HardwareReport {
+  profile: HardwareProfile;
+  fits: ModelFit[];
+  headline: string;
+}
+
 export interface TreeNode {
   name: string;
   path: string;
@@ -105,3 +144,32 @@ export type Item =
       status: "running" | "done";
     }
   | { kind: "error"; message: string };
+
+// --- Equipo (F1) -----------------------------------------------------------
+
+export interface User {
+  id: string;
+  email: string;
+  name: string;
+  created: string;
+}
+
+export type ProjectRole = "owner" | "admin" | "member";
+
+export interface Project {
+  id: string;
+  name: string;
+  ownerId: string;
+  created: string;
+  role?: ProjectRole;
+}
+
+export interface ProjectMember {
+  user: User;
+  role: ProjectRole;
+}
+
+export interface AuthState {
+  user: User | null;
+  bootstrap: boolean;
+}

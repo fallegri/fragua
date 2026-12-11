@@ -3,16 +3,20 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { createTools, toolMap, type ToolContext } from "@codeai/core";
+import { createTools, toolMap, type ToolContext } from "@fragua/core";
 import {
+  CATALOG,
   LlamaSupervisor,
   ModelStore,
   RuntimeManager,
+  buildReport,
   downloadFile,
   modelsDir,
-} from "@codeai/runtime";
+  parseLlamaDevices,
+  type HardwareProfile,
+} from "@fragua/runtime";
 
-const dir = await mkdtemp(path.join(tmpdir(), "codeai-smoke-"));
+const dir = await mkdtemp(path.join(tmpdir(), "fragua-smoke-"));
 const tools = toolMap(createTools());
 const ctx: ToolContext = { workspace: dir, signal: new AbortController().signal };
 
@@ -32,12 +36,12 @@ const read = await tools.get("read_file")!.run({ path: "src/hello.ts" }, ctx);
 check("read_file", read.content.includes("hello"), read.content.split("\n")[0]);
 
 const edit = await tools.get("edit_file")!.run(
-  { path: "src/hello.ts", old_string: "'world'", new_string: "'codeAI'" },
+  { path: "src/hello.ts", old_string: "'world'", new_string: "'fragua'" },
   ctx,
 );
 check("edit_file", !edit.isError, edit.content);
 const updated = await readFile(path.join(dir, "src/hello.ts"), "utf8");
-check("edit_file contenido", updated.includes("codeAI"));
+check("edit_file contenido", updated.includes("fragua"));
 
 const ambiguous = await tools
   .get("edit_file")!
@@ -54,7 +58,7 @@ check("path jail", Boolean(jail.isError), jail.content);
 const globbed = await tools.get("glob")!.run({ pattern: "**/*.ts" }, ctx);
 check("glob", globbed.content.includes("src/hello.ts"), globbed.content);
 
-const grep = await tools.get("grep")!.run({ pattern: "codeAI" }, ctx);
+const grep = await tools.get("grep")!.run({ pattern: "fragua" }, ctx);
 check("grep", grep.content.includes("hello.ts"), grep.content);
 
 const list = await tools.get("list_dir")!.run({ path: "src" }, ctx);
@@ -66,7 +70,7 @@ const bash = await tools
 check("run_bash", bash.content.includes("42"), bash.content.trim());
 
 // runtime: localización del binario de llama.cpp
-const binHome = await mkdtemp(path.join(tmpdir(), "codeai-bin-"));
+const binHome = await mkdtemp(path.join(tmpdir(), "fragua-bin-"));
 const exeName = process.platform === "win32" ? "llama-server.exe" : "llama-server";
 const nested = path.join(binHome, "bin", "llama-b9999", exeName);
 await mkdir(path.dirname(nested), { recursive: true });
@@ -84,7 +88,7 @@ await writeFile(custom, "fake-binary");
 supervisor.setBinaryPath(custom);
 check("runtime: setBinaryPath en caliente", supervisor.resolveBinary() === custom);
 
-const rtHome = await mkdtemp(path.join(tmpdir(), "codeai-rt-"));
+const rtHome = await mkdtemp(path.join(tmpdir(), "fragua-rt-"));
 const manager = new RuntimeManager({ home: rtHome });
 const gguf = path.join(rtHome, "my-model.gguf");
 await writeFile(gguf, Buffer.from("GGUF\0\0\0\0"));
@@ -140,6 +144,59 @@ const shortErr = await downloadFile(
   .catch((err: Error) => err);
 check("runtime: detecta descarga truncada", shortErr instanceof Error, shortErr?.message ?? "");
 http.close();
+
+// hardware: parser de llama-server + recomendación de modelos
+const devices = parseLlamaDevices(
+  "Available devices:\n" +
+    "  Vulkan0: NVIDIA GeForce GTX 1070 (8274 MiB, 7500 MiB free)\n" +
+    "  Vulkan1: Intel(R) UHD Graphics 630 (16312 MiB, 15544 MiB free)\n",
+);
+check("hardware: parsea dispositivos", devices.length === 2, devices.map((d) => d.backend).join(","));
+
+const profile: HardwareProfile = {
+  os: "test",
+  cpu: { model: "test cpu", cores: 12 },
+  ramTotalBytes: 32 * 1024 ** 3,
+  ramFreeBytes: 16 * 1024 ** 3,
+  diskFreeBytes: 200 * 1024 ** 3,
+  gpus: [
+    {
+      backend: "Vulkan0",
+      name: "NVIDIA GeForce GTX 1070",
+      totalBytes: 8 * 1024 ** 3,
+      freeBytes: 7 * 1024 ** 3,
+      source: "llama",
+    },
+  ],
+  bestGpu: {
+    backend: "Vulkan0",
+    name: "NVIDIA GeForce GTX 1070",
+    totalBytes: 8 * 1024 ** 3,
+    freeBytes: 7 * 1024 ** 3,
+    source: "llama",
+  },
+  vramBudgetBytes: Math.floor(8 * 1024 ** 3 * 0.92),
+  notes: [],
+};
+const report = buildReport(profile, CATALOG);
+const fit7 = report.fits.find((f) => f.id === "qwen2.5-coder-7b-q4")!;
+const fit14 = report.fits.find((f) => f.id === "qwen2.5-coder-14b-q4")!;
+const fit3 = report.fits.find((f) => f.id === "llama-3.2-3b-q4")!;
+check("hardware: 7B entra en 8 GB", fit7.vram !== "no", fit7.note);
+check("hardware: 7B limita el contexto", fit7.maxContext > 0 && fit7.maxContext <= 16384, String(fit7.maxContext));
+check("hardware: 14B no entra en 8 GB", fit14.vram === "no", fit14.note);
+check("hardware: 3B entra completo", fit3.vram === "full", fit3.note);
+check("hardware: headline útil", report.headline.includes("VRAM") || report.headline.includes("CPU"), report.headline);
+
+const cpuOnly = buildReport(
+  { ...profile, gpus: [], bestGpu: undefined, vramBudgetBytes: 0 },
+  CATALOG,
+);
+check(
+  "hardware: sin GPU no promete VRAM",
+  cpuOnly.fits.every((f) => f.vram === "no"),
+  cpuOnly.headline,
+);
 
 const notGguf = path.join(rtHome, "model.bin");
 await writeFile(notGguf, "x");

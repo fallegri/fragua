@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { networkInterfaces } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
@@ -17,14 +18,35 @@ if (existsSync(webDist)) {
 }
 
 const port = Number(process.env.PORT ?? 7317);
+const host =
+  state.config.host || process.env.FRAGUA_HOST || process.env.CODEAI_HOST || "0.0.0.0";
 
-const server = serve({ fetch: app.fetch, port, hostname: "127.0.0.1" }, (info) => {
-  console.log(`codeAI server  → http://127.0.0.1:${info.port}`);
+const server = serve({ fetch: app.fetch, port, hostname: host }, (info) => {
+  console.log(`fragua server  → http://${host}:${info.port}`);
+  for (const url of lanUrls(host, info.port)) {
+    console.log(`  LAN           → ${url}`);
+  }
   console.log(`workspace      → ${state.config.workspace}`);
   console.log(
     `llama-server   → ${state.runtime.supervisor.resolveBinary() ?? "no instalado"}`,
   );
+  console.log(
+    `auth           → ${state.team.hasUsers() ? "activada" : "modo local (sin usuarios)"}`,
+  );
 });
+
+function lanUrls(bindHost: string, port: number): string[] {
+  if (bindHost !== "0.0.0.0" && bindHost !== "::") return [];
+  const urls: string[] = [];
+  for (const list of Object.values(networkInterfaces())) {
+    for (const net of list ?? []) {
+      if (net.family === "IPv4" && !net.internal) {
+        urls.push(`http://${net.address}:${port}`);
+      }
+    }
+  }
+  return urls;
+}
 
 async function shutdown(): Promise<void> {
   try {
@@ -32,6 +54,7 @@ async function shutdown(): Promise<void> {
   } catch {
     // ignore
   }
+  state.close();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 2000).unref();
 }

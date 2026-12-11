@@ -1,4 +1,4 @@
-# codeAI — Plan
+# fragua — Plan
 
 Agente de código local-first, con runtime propio de modelos (estilo Ollama) y
 UI web. Nace como "vertical de desarrollo" y crece por *packs* (datos/BI, RAG).
@@ -12,7 +12,7 @@ UI web. Nace como "vertical de desarrollo" y crece por *packs* (datos/BI, RAG).
 | LLM | Capa propia: OpenAI-compatible (streaming+tools) y Anthropic nativo |
 | Modelos locales | llama.cpp (`llama-server`) como sidecar gestionado |
 | Safetensors | Importación → conversión a GGUF → cuantización (fp16 7B = 14 GB no cabe en 8 GB) |
-| Persistencia | SQLite (`node:sqlite`) en `%APPDATA%\codeAI` |
+| Persistencia | SQLite (`node:sqlite`) en `%APPDATA%\fragua` |
 | Servidor | Hono + SSE |
 | UI | React + Vite + CSS propio |
 | Seguridad | *Path jail* al workspace, modo `plan` de solo lectura, aprobaciones |
@@ -32,6 +32,12 @@ apps/web ──HTTP/SSE──▶ apps/server ──▶ packages/core ──▶ p
 - **server**: API REST + SSE; une core y runtime.
 - **web**: chat con streaming, timeline de tools, diffs, aprobaciones, selector
   de modelo y descarga de modelos.
+
+## Modo equipo (LAN)
+
+Escenario multi-usuario en red local con IA propia por usuario (local o
+comercial) y opción de consumir la IA del servidor. Diseño completo en
+[TEAM-LAN.md](./TEAM-LAN.md).
 
 ## Hitos
 
@@ -63,6 +69,13 @@ GTX 1070 8 GB (Pascal, sin FlashAttention) + 32 GB RAM.
 - **M3 ✅** UI web servida por el API.
 - **M4 ⏳** repo map, git, evals.
 - **M5 ⏳** Tauri.
+
+### Equipo (LAN)
+
+- **F1 ✅** servidor LAN (`0.0.0.0`), auth (scrypt + cookie HMAC revocable),
+  proyectos y miembros con roles. Ver [TEAM-LAN-F1.md](./TEAM-LAN-F1.md).
+- **F2–F6 ⏳** worktrees/merge, catálogo de modelos, companion, fallback,
+  presencia.
 
 ## Riesgos
 

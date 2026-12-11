@@ -1,7 +1,8 @@
-# codeAI
+# fragua
 
 Agente de código **local-first** con runtime propio de modelos (estilo Ollama) y
-UI web. Plan completo en [`docs/PLAN.md`](docs/PLAN.md).
+UI web. Cada dev con su IA, todos en la misma forja. Plan completo en
+[`docs/PLAN.md`](docs/PLAN.md) y modo equipo en [`docs/TEAM-LAN.md`](docs/TEAM-LAN.md).
 
 ## Requisitos
 
@@ -14,15 +15,48 @@ UI web. Plan completo en [`docs/PLAN.md`](docs/PLAN.md).
 
 ```bash
 npm install
-npm run dev:server   # http://127.0.0.1:7317
-npm run dev:web      # http://127.0.0.1:5173
+npm run dev:server   # API en http://127.0.0.1:7317
+npm run dev:web      # UI con recarga en http://127.0.0.1:5173
 ```
 
 Abre `http://127.0.0.1:5173`.
 
+Para usar el servidor solo (sirve la UI ya compilada, ideal para LAN):
+
+```bash
+npm run build:web    # genera apps/web/dist (no viene en git)
+npm run dev:server   # http://<tu-IP-LAN>:7317
+```
+
+## Modo equipo (LAN)
+
+El servidor escucha en `0.0.0.0:7317`, así que los demás se conectan desde el
+navegador a `http://<IP-del-anfitrion>:7317` (la IP exacta se imprime al
+arrancar). No hace falta instalar nada en sus máquinas.
+
+- Sin usuarios, la app arranca en **modo local** (como siempre).
+- El **primer usuario que se registra queda como owner** y activa la auth para
+  todos (cookie `httpOnly` firmada con HMAC; el logout revoca el token).
+- Cada usuario crea **proyectos** e invita por email a otros usuarios ya
+  registrados, con rol `owner` · `admin` · `member`.
+
+Datos en `%APPDATA%\fragua` (`config.json`, `sessions.db`, `team.db`,
+`auth.key`). Si vienes de la versión `codeAI`, la carpeta se migra sola la
+primera vez.
+
+### Variables de entorno
+
+| Variable | Para qué | Antiguo alias |
+|---|---|---|
+| `FRAGUA_HOME` | directorio de datos/config | `CODEAI_HOME` |
+| `FRAGUA_HOST` | interfaz de escucha (def. `0.0.0.0`) | `CODEAI_HOST` |
+| `FRAGUA_WORKSPACE` | workspace del agente | `CODEAI_WORKSPACE` |
+| `FRAGUA_MODEL` | modelo por defecto | `CODEAI_MODEL` |
+| `FRAGUA_LLAMA_SERVER` | ruta a `llama-server` | `CODEAI_LLAMA_SERVER` |
+
 ## Configuración
 
-`%APPDATA%\codeAI\config.json` (o `CODEAI_HOME`):
+`%APPDATA%\fragua\config.json` (o `FRAGUA_HOME`):
 
 ```jsonc
 {
@@ -70,7 +104,7 @@ scripts/           init-config, smokes
 ## Scripts
 
 ```bash
-npm run init         # crea %APPDATA%\codeAI\config.json
+npm run init         # crea %APPDATA%\fragua\config.json
 npm run typecheck    # TS en los 4 paquetes
 npm run smoke        # tools: read/write/edit/glob/grep/bash + path jail
 npm run smoke:agent  # loop del agente, plan/build y aprobaciones (LLM simulado)
