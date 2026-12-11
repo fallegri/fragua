@@ -47,12 +47,11 @@ export function ModelsPanel({
   const [ggufPath, setGgufPath] = useState("");
   const [backend, setBackend] = useState<Backend>("auto");
   const [showLogs, setShowLogs] = useState(false);
+  const [provider, setProvider] = useState<ProviderKind>("openai");
 
   if (!open) return null;
 
   const pathReady = ggufPath.trim().toLowerCase().endsWith(".gguf");
-
-  const [provider, setProvider] = useState<ProviderKind>("openai");
 
   return (
     <div className="overlay" onClick={onClose}>

@@ -23,9 +23,22 @@ async function json<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     const text = await res.text().catch(() => "");
-    throw new Error(text || `${res.status} ${res.statusText}`);
+    throw new Error(errorMessage(text) || `${res.status} ${res.statusText}`);
   }
   return (await res.json()) as T;
+}
+
+/** Extrae un mensaje legible de un error de la API (`{"error":"..."}`). */
+function errorMessage(text: string): string {
+  if (!text) return "";
+  try {
+    const data = JSON.parse(text) as { error?: unknown; message?: unknown };
+    const msg = data.error ?? data.message;
+    if (typeof msg === "string" && msg) return msg;
+  } catch {
+    // no era JSON: se devuelve el texto tal cual
+  }
+  return text.slice(0, 300);
 }
 
 export const api = {

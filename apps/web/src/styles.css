@@ -113,6 +113,8 @@ pre {
 
 .sessions {
   flex: 1;
+  /* Sin min-height:0 la lista no encoge y empuja el pie fuera de la pantalla. */
+  min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -159,6 +161,8 @@ pre {
 .sidebar-footer {
   border-top: 1px solid var(--border);
   padding-top: 10px;
+  /* Nunca se comprime: siempre visible aunque haya muchas sesiones. */
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: 8px;

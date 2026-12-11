@@ -509,6 +509,14 @@ export default function App() {
                 </optgroup>
               ))}
             </select>
+
+            <button
+              className="btn small ghost"
+              onClick={() => setShowModels(true)}
+              title="Modelos locales: cargar, descargar o importar"
+            >
+              ⚙ Modelos
+            </button>
           </div>
         </header>
 
