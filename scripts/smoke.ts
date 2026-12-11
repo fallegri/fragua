@@ -138,6 +138,7 @@ const shortErr = await downloadFile(
   () => {},
   undefined,
   undefined,
+  1,
   1000,
 )
   .then(() => null)

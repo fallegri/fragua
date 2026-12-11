@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { createWriteStream } from "node:fs";
-import { mkdir, stat } from "node:fs/promises";
+import { mkdir, rm, stat, truncate, writeFile } from "node:fs/promises";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import type { DownloadProgress } from "./types.js";
 
 export function hfResolveUrl(repo: string, file: string): string {
@@ -11,6 +13,15 @@ export function hfResolveUrl(repo: string, file: string): string {
 /** Sha256 hexadecimal de un Buffer (síncrono). */
 export function sha256(buf: Buffer): string {
   return createHash("sha256").update(buf).digest("hex");
+}
+
+/** Normaliza errores de red para que el mensaje sea legible. */
+function friendlyError(err: unknown): string {
+  const msg = (err as Error)?.message ?? String(err);
+  if (/terminated|aborted|ECONNRESET|socket hang up/i.test(msg)) {
+    return "se cortó la conexión antes de terminar";
+  }
+  return msg;
 }
 
 /** Sha256 de un archivo en disco (streaming, asíncrono). */
@@ -92,23 +103,40 @@ export async function downloadFile(
     throw new Error(`Descarga fallida: HTTP ${res.status} ${res.statusText}`);
   }
 
-  // --- MODO LEGACY: descarga completa de un solo hilo ---
+  // --- MODO LEGACY: descarga completa de un solo hilo (streaming a disco) ---
   if (parallelChunks <= 1) {
-    const bodyArrayBuffer = await res.arrayBuffer();
-    const allBuf = Buffer.from(bodyArrayBuffer);
-    const out = createWriteStream(dest, { flags: fileSize > 0 ? "a" : "w" });
-    await new Promise<void>((resolve, reject) => {
-      out.on("error", reject);
-      out.on("finish", resolve);
-      out.write(allBuf);
-    });
+    if (!res.body) throw new Error("Descarga fallida: respuesta sin cuerpo");
+
+    // Si el servidor declara content-length, ese es el tamaño esperado total.
+    const declared = res.headers.get("content-length");
+    const expected =
+      expectedSize ?? (declared ? fileSize + Number(declared) : undefined);
+
+    // Si falla a mitad, recuperamos el estado previo para poder reanudar.
+    const restore = async (): Promise<void> => {
+      if (fileSize > 0) await truncate(dest, fileSize).catch(() => undefined);
+      else await rm(dest, { force: true }).catch(() => undefined);
+    };
+
+    try {
+      await pipeline(
+        Readable.fromWeb(
+          res.body as unknown as Parameters<typeof Readable.fromWeb>[0],
+        ),
+        createWriteStream(dest, { flags: fileSize > 0 ? "a" : "w" }),
+      );
+    } catch (err) {
+      await restore();
+      throw new Error(`Descarga interrumpida: ${friendlyError(err)}`);
+    }
+
     const finalSize = (await stat(dest)).size;
     // Verificación OBLIGATORIA: si esperábamos un tamaño y el archivo es corto, lanzar error.
-    if (expectedSize !== undefined && finalSize < expectedSize) {
-      try { require("node:fs").promises.rm(dest, { force: true }); } catch {}
-      throw new Error(`Descarga incompleta: ${finalSize} de ${expectedSize} bytes`);
+    if (expected !== undefined && finalSize < expected) {
+      await restore();
+      throw new Error(`Descarga incompleta: ${finalSize} de ${expected} bytes`);
     }
-    onProgress({ received: finalSize, total: expectedSize });
+    onProgress({ received: finalSize, total: expected });
     return;
   }
 
@@ -152,22 +180,20 @@ export async function downloadFile(
     // Retry fallidos de forma secuencial.
     for (const s of settled) {
       if (s.status !== "fulfilled") {
-        const reason = s.reason as any;
+        const reason = s.reason as { range?: { start: number; end: number } };
         const r = reason?.range ?? { start: -1, end: -1 };
         try {
           const buf = await downloadRange(url, r.start, r.end, token);
           ok.push({ buf, start: r.start, end: r.end });
-        } catch { /* ignore second failure */ }
+        } catch {
+          // segundo intento fallido: se detecta abajo por tamaño
+        }
       }
     }
     results = ok;
   } catch (e) {
-    try { await stat(dest).then(() => require("node:fs").promises.rm(dest, { force: true })).catch(() => {}) } catch {}
-    if (expectedSize !== undefined) {
-      try { require("node:fs").promises.rm(dest, { force: true }); } catch {}
-      throw new Error(`Descarga incompleta: verifique la conexión`);
-    }
-    return;
+    await rm(dest, { force: true }).catch(() => undefined);
+    throw new Error(`Descarga incompleta: ${(e as Error).message}`);
   } finally {
     controller.abort();
   }
@@ -177,16 +203,11 @@ export async function downloadFile(
   const finalBuf = Buffer.concat(results.map((r) => r.buf));
 
   // Escribir archivo completo (sobrescribimos el parcial).
-  const out = createWriteStream(dest);
-  await new Promise<void>((resolve, reject) => {
-    out.on("error", reject);
-    out.on("finish", resolve);
-    out.write(finalBuf);
-  });
+  await writeFile(dest, finalBuf);
   // Verificación OBLIGATORIA para paralelo también.
   const finalSize = (await stat(dest)).size;
   if (expectedSize !== undefined && finalSize < expectedSize) {
-    try { require("node:fs").promises.rm(dest, { force: true }); } catch {}
+    await rm(dest, { force: true }).catch(() => undefined);
     throw new Error(`Descarga incompleta: ${finalSize} de ${expectedSize} bytes`);
   }
   onProgress({ received: finalSize, total: expectedSize });
