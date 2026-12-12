@@ -6,7 +6,11 @@ import type {
   Usage,
 } from "../types.js";
 import { parseToolArgs, sseLines } from "./sse.js";
-import { renderUserContent } from "../attachments.js";
+import {
+  attachmentImagePaths,
+  readAttachmentImages,
+  renderUserContent,
+} from "../attachments.js";
 
 type Block = Record<string, unknown>;
 
@@ -24,7 +28,7 @@ export class AnthropicProvider implements Provider {
       model,
       max_tokens: req.maxTokens ?? 8192,
       system: req.system,
-      messages: toAnthropicMessages(req.messages),
+      messages: await toAnthropicMessages(req.messages, req.workspace, req.vision === true),
       stream: true,
     };
     if (req.tools.length) {
@@ -36,16 +40,24 @@ export class AnthropicProvider implements Provider {
     }
     if (req.temperature !== undefined) body.temperature = req.temperature;
 
-    const res = await fetch(url, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-api-key": this.apiKey,
-        "anthropic-version": "2023-06-01",
-      },
-      body: JSON.stringify(body),
-      signal: req.signal,
-    });
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": this.apiKey,
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify(body),
+        signal: req.signal,
+      });
+    } catch (err) {
+      if (req.signal.aborted) throw err;
+      throw new Error(
+        `${this.id}: no se pudo conectar con ${this.baseURL} — ${(err as Error).message}`,
+      );
+    }
 
     if (!res.ok || !res.body) {
       const detail = await res.text().catch(() => "");
@@ -118,7 +130,11 @@ export class AnthropicProvider implements Provider {
   }
 }
 
-function toAnthropicMessages(messages: ChatMessage[]): Block[] {
+async function toAnthropicMessages(
+  messages: ChatMessage[],
+  workspace?: string,
+  vision = false,
+): Promise<Block[]> {
   const out: Block[] = [];
   const push = (role: "user" | "assistant", content: Block[]) => {
     if (!content.length) return;
@@ -132,7 +148,22 @@ function toAnthropicMessages(messages: ChatMessage[]): Block[] {
 
   for (const m of messages) {
     if (m.role === "user") {
-      push("user", [{ type: "text", text: renderUserContent(m.text, m.attachments) }]);
+      const content: Block[] = [
+        { type: "text", text: renderUserContent(m.text, m.attachments) },
+      ];
+      if (vision) {
+        for (const attachment of (m.attachments ?? []).filter(
+          (a) => attachmentImagePaths(a).length,
+        )) {
+          for (const image of await readAttachmentImages(attachment, workspace)) {
+            content.push({
+              type: "image",
+              source: { type: "base64", media_type: image.mime, data: image.data },
+            });
+          }
+        }
+      }
+      push("user", content);
     } else if (m.role === "assistant") {
       const content: Block[] = [];
       if (m.text?.trim()) content.push({ type: "text", text: m.text });

@@ -4,6 +4,7 @@ import { AuthScreen } from "./components/AuthScreen.js";
 import { Chat } from "./components/Chat.js";
 import { MembersPanel } from "./components/MembersPanel.js";
 import { ModelsPanel } from "./components/ModelsPanel.js";
+import { MyAIPanel } from "./components/MyAIPanel.js";
 import { Sidebar } from "./components/Sidebar.js";
 import type {
   AgentEvent,
@@ -23,6 +24,7 @@ import type {
   RuntimeStatus,
   Session,
   ToolCall,
+  UserProvider,
 } from "./types.js";
 
 export default function App() {
@@ -42,6 +44,8 @@ export default function App() {
     title: string;
   } | null>(null);
   const [showModels, setShowModels] = useState(false);
+  const [showMyAI, setShowMyAI] = useState(false);
+  const [myProviders, setMyProviders] = useState<UserProvider[]>([]);
   const [mode, setMode] = useState<Mode>("build");
   const [model, setModel] = useState("");
   const [input, setInput] = useState("");
@@ -73,6 +77,11 @@ export default function App() {
     setInfo(next);
   }, []);
 
+  const refreshMyAI = useCallback(async () => {
+    const [res] = await Promise.all([api.myProviders(), refreshModels()]);
+    setMyProviders(res.providers);
+  }, [refreshModels]);
+
   const active = Boolean(auth?.user) || anon;
 
   const loadProjects = useCallback(async () => {
@@ -102,13 +111,19 @@ export default function App() {
     if (!active) return;
     void (async () => {
       try {
-        const [i, m, s] = await Promise.all([api.info(), api.models(), api.sessions()]);
+        const [i, m, s, prov] = await Promise.all([
+          api.info(),
+          api.models(),
+          api.sessions(),
+          api.myProviders(),
+        ]);
         setInfo(i);
         setRuntime(i.runtime);
         setModel((prev) => prev || i.defaultModel);
         setAllModels(m.models);
         setLocalModels(m.local);
         setSessions(s.sessions);
+        setMyProviders(prov.providers);
         await loadProjects();
       } catch (err) {
         setError((err as Error).message);
@@ -296,7 +311,26 @@ export default function App() {
         session.id,
         Array.from(list),
       );
-      const merged = [...attachments, ...uploaded];
+      const vision = allModels.find((m) => m.ref === model)?.vision === true;
+      const accepted: ChatAttachment[] = [];
+      const rejected: string[] = [];
+      for (const attachment of uploaded) {
+        const needsVision =
+          attachment.kind === "image" ||
+          (attachment.kind === "pdf" && !attachment.preview?.trim());
+        if (needsVision && !vision) {
+          rejected.push(attachment.name);
+          continue;
+        }
+        accepted.push(attachment);
+      }
+      if (rejected.length) {
+        setError(
+          `${rejected.join(", ")}: ese archivo necesita un modelo con visión. ` +
+            `Elige el modelo VL en el selector (marcado «visión» en Mi IA).`,
+        );
+      }
+      const merged = [...attachments, ...accepted];
       if (merged.length > 5) {
         setError("máximo 5 adjuntos por mensaje");
       }
@@ -578,6 +612,7 @@ export default function App() {
                   {models.map((m) => (
                     <option key={m.ref} value={m.ref}>
                       {m.label}
+                      {m.vision ? " · visión" : ""}
                     </option>
                   ))}
                 </optgroup>
@@ -591,6 +626,19 @@ export default function App() {
             >
               ⚙ Modelos
             </button>
+
+            {auth.user && (
+              <button
+                className="btn small ghost"
+                onClick={() => {
+                  void refreshMyAI();
+                  setShowMyAI(true);
+                }}
+                title="Añade tu propio modelo (en tu PC o en la nube)"
+              >
+                🧠 Mi IA
+              </button>
+            )}
           </div>
         </header>
 
@@ -641,7 +689,12 @@ export default function App() {
             <div className="attach-list">
               {attachments.map((attachment) => (
                 <span className="attach-chip" key={attachment.path} title={attachment.path}>
-                  📎 {attachment.name}
+                  {attachment.kind === "image" ? "🖼" : "📎"} {attachment.name}
+                  {attachment.kind === "pdf" && attachment.pages
+                    ? ` · ${attachment.pages} pág.`
+                    : attachment.kind === "image"
+                      ? " · imagen"
+                      : ""}
                   <button
                     className="icon-btn"
                     title="Quitar adjunto"
@@ -747,6 +800,13 @@ export default function App() {
           onRemove={removeMember}
         />
       )}
+
+      <MyAIPanel
+        open={showMyAI}
+        onClose={() => setShowMyAI(false)}
+        providers={myProviders}
+        onRefresh={refreshMyAI}
+      />
     </div>
   );
 }
@@ -770,7 +830,11 @@ function patchTool(
 function groupByProvider(models: ModelInfo[]): Record<string, ModelInfo[]> {
   const groups: Record<string, ModelInfo[]> = {};
   for (const model of models) {
-    const key = model.local ? "local" : model.provider;
+    const key = model.local
+      ? "local"
+      : model.scope === "mine"
+        ? "Mi IA"
+        : model.provider;
     (groups[key] ??= []).push(model);
   }
   return groups;

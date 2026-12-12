@@ -19,7 +19,11 @@ export interface ChatAttachment {
   name: string;
   path: string;
   size: number;
+  kind?: "text" | "image" | "pdf";
+  mime?: string;
   preview?: string;
+  pages?: number;
+  images?: string[];
 }
 
 export type ChatMessage =
@@ -52,6 +56,8 @@ export interface ModelInfo {
   model: string;
   label: string;
   local?: boolean;
+  scope?: "global" | "mine";
+  vision?: boolean;
 }
 
 export interface LocalModel {
@@ -179,4 +185,27 @@ export interface ProjectMember {
 export interface AuthState {
   user: User | null;
   bootstrap: boolean;
+}
+
+// --- Mi IA (F3) ------------------------------------------------------------
+
+export type UserProviderKind = "openai" | "anthropic";
+
+export interface UserProviderModel {
+  id: string;
+  label?: string;
+  vision?: boolean;
+  context?: number;
+}
+
+export interface UserProvider {
+  id: string;
+  userId: string;
+  label: string;
+  kind: UserProviderKind;
+  baseUrl: string;
+  models: UserProviderModel[];
+  hasKey: boolean;
+  created: string;
+  updated: string;
 }

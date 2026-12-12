@@ -44,9 +44,15 @@ arrancar). No hace falta instalar nada en sus máquinas.
   owner (migración automática, sin pérdidas).
 - **Adjuntar archivos al chat**: botón 📎 en el compositor. Los archivos se
   guardan en `<workspace>/.fragua/uploads/<sesión>/` (máx. 20 MB y 5 por
-  mensaje para texto/CSV/JSON/código; el `.fragua/` está en `.gitignore`). El
-  modelo recibe un extracto inicial y la ruta para leer el resto con
-  `read_file`/`bash`, así no revienta el contexto con datasets grandes.
+  mensaje; el `.fragua/` está en `.gitignore`). El modelo recibe un extracto
+  inicial y la ruta para leer el resto con `read_file`/`bash`, así no revienta
+  el contexto con datasets grandes.
+- **PDFs**: se extrae su texto y se renderizan hasta 5 páginas a PNG. Con un
+  modelo de texto responde sobre el contenido digital; con un modelo **VL**
+  (visión) también puede leer escaneos, tablas e imágenes.
+- **Mi IA**: cada usuario puede añadir su propio endpoint (llama-server en su
+  PC, Ollama, LM Studio o la nube) y usarlo solo él. La inferencia ocurre en
+  su hardware; el servidor mantiene el chat, las tools y el workspace.
 
 Datos en `%APPDATA%\fragua` (`config.json`, `sessions.db`, `team.db`,
 `auth.key`). Si vienes de la versión `codeAI`, la carpeta se migra sola la
@@ -99,6 +105,32 @@ primera vez.
 Flujo verificado con un GGUF real: descarga del motor (39 MB Vulkan),
 extracción, carga, chat y liberación de VRAM.
 
+## Mi IA: un modelo por usuario
+
+Para que un dev use su propia GPU sin quitarte la tuya, ejecuta el modelo en
+**su** PC y añade el endpoint en Fragua (`🧠 Mi IA`). El servidor solo habla por
+HTTP con ese endpoint; no instala nada allí.
+
+En el PC que presta el modelo (ejemplo con Qwen3-VL 4B + visión):
+
+```powershell
+llama-server `
+  -m Qwen3VL-4B-Instruct-Q4_K_M.gguf `
+  --mmproj mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf `
+  -c 8192 -ngl 99 --jinja --host 0.0.0.0 --port 8123 --api-key "una-clave-larga"
+```
+
+1. Abre el puerto solo en la red privada (firewall de Windows: perfil privado).
+2. En Fragua: **🧠 Mi IA → Añadir endpoint** →
+   `http://<IP-del-cliente>:8123/v1`, la clave y el id del modelo.
+3. Marca **visión** si cargaste un modelo VL con `--mmproj`: habilitará adjuntar
+   imágenes y PDFs escaneados. Sin visión, los PDFs se leen por su texto.
+4. El modelo aparece como `mine/<provider>/<modelo>` y **solo lo ve su dueño**.
+
+La API key se guarda cifrada (AES-256-GCM con una clave derivada de
+`auth.key`) y nunca se devuelve al navegador. Si el PC del modelo está apagado,
+solo fallan los chats de su dueño, con un error legible.
+
 ## Estructura
 
 ```
@@ -116,7 +148,7 @@ npm run init         # crea %APPDATA%\fragua\config.json
 npm run typecheck    # TS en los 4 paquetes
 npm run smoke        # tools: read/write/edit/glob/grep/bash + path jail
 npm run smoke:agent  # loop del agente, plan/build y aprobaciones (LLM simulado)
-npm run smoke:api    # API + SSE + persistencia de punta a punta
+npm run smoke:api    # API + SSE + persistencia + Mi IA + PDF/visión de punta a punta
 npm run check        # todo lo anterior
 npm run build:web    # UI estática; el server la sirve en :7317
 ```
@@ -134,6 +166,7 @@ npm run build:web    # UI estática; el server la sirve en :7317
 | M5 · empaquetado Tauri | ⏳ |
 | F1 · equipo en LAN (auth, proyectos y miembros) | ✅ |
 | F1b · sesiones por usuario + adjuntos en el chat | ✅ |
+| F3 · Mi IA por usuario + visión + PDFs | ✅ |
 
 ## Notas
 

@@ -15,14 +15,18 @@ import {
   verifyToken,
   SESSION_COOKIE,
   SESSION_TTL_MS,
+  imageMime,
   type Mode,
   type ProjectRole,
   type TeamUser,
   type ToolCall,
   type ChatAttachment,
+  type ModelInfo,
+  type UserProviderModel,
 } from "@fragua/core";
 import { installLlamaServer, buildReport, detectHardware } from "@fragua/runtime";
 import { Run } from "./runs.js";
+import { extractPdfText, renderPdfPages } from "./pdf.js";
 import type { AppState } from "./state.js";
 
 type Env = { Variables: { user?: TeamUser } };
@@ -79,6 +83,35 @@ export function createApp(state: AppState) {
     if (user) return session.ownerId === user.id ? session : undefined;
     // Modo local (sin cuentas): solo las sesiones sin dueño.
     return session.ownerId === null ? session : undefined;
+  }
+
+  /**
+   * Resuelve una ref de modelo. `mine/...` solo puede resolverlo su dueño;
+   * nunca cae a un proveedor global con el mismo nombre.
+   */
+  function resolveModel(ref: string, userId: string | undefined) {
+    if (ref.startsWith("mine/")) {
+      if (!userId) throw new Error("Necesitas una cuenta para usar «Mi IA».");
+      const found = state.userProviders.resolve(ref, userId);
+      if (!found) {
+        throw new Error(
+          `El modelo "${ref}" no está en tu «Mi IA» (¿borraste el proveedor?). Elige otro modelo.`,
+        );
+      }
+      return {
+        provider: state.userProviders.provider(found.record),
+        model: found.model.id,
+        info: {
+          ref,
+          provider: "mine",
+          model: found.model.id,
+          label: `${found.record.label} · ${found.model.label ?? found.model.id}`,
+          scope: "mine",
+          vision: found.model.vision === true,
+        } satisfies ModelInfo,
+      };
+    }
+    return state.registry.resolve(ref);
   }
 
   // Con al menos un usuario registrado, la API exige sesión. Sin usuarios se
@@ -154,10 +187,123 @@ export function createApp(state: AppState) {
     return c.json({ user: user ?? null, bootstrap: !state.team.hasUsers() });
   });
 
+  // --- Mi IA: endpoints de inferencia por usuario --------------------------
+
+  app.get("/api/me/providers", (c) => {
+    const user = c.get("user");
+    if (!user) return c.json({ providers: [] });
+    return c.json({ providers: state.userProviders.list(user.id) });
+  });
+
+  app.post("/api/me/providers", async (c) => {
+    const user = c.get("user");
+    if (!user) return c.json({ error: "necesitas una cuenta" }, 401);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      label?: string;
+      kind?: "openai" | "anthropic";
+      baseUrl?: string;
+      apiKey?: string;
+      models?: unknown;
+    };
+    const baseUrl = (body.baseUrl ?? "").trim();
+    if (!isHttpUrl(baseUrl)) {
+      return c.json({ error: "baseUrl debe ser una URL http(s) válida" }, 400);
+    }
+    const models = normalizeProviderModels(body.models);
+    if (!models.length) {
+      return c.json({ error: "indica al menos un modelo" }, 400);
+    }
+    const provider = state.userProviders.create(user.id, {
+      label: body.label ?? "Mi IA",
+      kind: body.kind === "anthropic" ? "anthropic" : "openai",
+      baseUrl,
+      apiKey: body.apiKey?.trim() || undefined,
+      models,
+    });
+    return c.json({ provider }, 201);
+  });
+
+  app.patch("/api/me/providers/:id", async (c) => {
+    const user = c.get("user");
+    if (!user) return c.json({ error: "necesitas una cuenta" }, 401);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      label?: string;
+      kind?: "openai" | "anthropic";
+      baseUrl?: string;
+      apiKey?: string;
+      models?: unknown;
+    };
+    if (body.baseUrl !== undefined && !isHttpUrl(body.baseUrl)) {
+      return c.json({ error: "baseUrl debe ser una URL http(s) válida" }, 400);
+    }
+    const provider = state.userProviders.update(c.req.param("id"), user.id, {
+      ...(body.label !== undefined ? { label: body.label } : {}),
+      ...(body.kind ? { kind: body.kind } : {}),
+      ...(body.baseUrl !== undefined ? { baseUrl: body.baseUrl } : {}),
+      ...(body.apiKey !== undefined ? { apiKey: body.apiKey.trim() } : {}),
+      ...(body.models !== undefined
+        ? { models: normalizeProviderModels(body.models) }
+        : {}),
+    });
+    if (!provider) return c.json({ error: "proveedor no encontrado" }, 404);
+    return c.json({ provider });
+  });
+
+  app.delete("/api/me/providers/:id", (c) => {
+    const user = c.get("user");
+    if (!user) return c.json({ error: "necesitas una cuenta" }, 401);
+    const ok = state.userProviders.remove(c.req.param("id"), user.id);
+    if (!ok) return c.json({ error: "proveedor no encontrado" }, 404);
+    return c.json({ ok: true });
+  });
+
+  /** Comprueba que el endpoint responde y lista sus modelos. */
+  app.post("/api/me/providers/:id/test", async (c) => {
+    const user = c.get("user");
+    if (!user) return c.json({ error: "necesitas una cuenta" }, 401);
+    const record = state.userProviders.get(c.req.param("id"), user.id);
+    if (!record) return c.json({ error: "proveedor no encontrado" }, 404);
+    if (record.kind === "anthropic") {
+      return c.json({ ok: true, note: "Anthropic no expone /models: prueba enviando un mensaje." });
+    }
+    const apiKey = state.userProviders.apiKey(record.id, user.id);
+    const started = Date.now();
+    try {
+      const res = await fetch(`${record.baseUrl.replace(/\/+$/, "")}/models`, {
+        headers: apiKey ? { authorization: `Bearer ${apiKey}` } : {},
+        signal: AbortSignal.timeout(8000),
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        return c.json({
+          ok: false,
+          error: `HTTP ${res.status} ${res.statusText}: ${text.slice(0, 300)}`,
+        });
+      }
+      let models: string[] = [];
+      try {
+        const data = JSON.parse(text) as { data?: { id?: string }[]; models?: { name?: string }[] };
+        models = (data.data ?? []).map((m) => m.id).filter((id): id is string => Boolean(id));
+        if (!models.length) {
+          models = (data.models ?? [])
+            .map((m) => m.name)
+            .filter((id): id is string => Boolean(id));
+        }
+      } catch {
+        // respuesta no JSON: el endpoint responde, que ya es información
+      }
+      return c.json({ ok: true, ms: Date.now() - started, models });
+    } catch (err) {
+      return c.json({
+        ok: false,
+        error: `No se pudo conectar: ${(err as Error).message}`,
+      });
+    }
+  });
+
   // --- Proyectos -----------------------------------------------------------
 
-  app.get("/api/projects", (c) => {
-    const user = c.get("user");
+  app.get("/api/projects", (c) => {    const user = c.get("user");
     if (!user) return c.json({ projects: [] });
     return c.json({ projects: state.team.listProjectsForUser(user.id) });
   });
@@ -239,13 +385,29 @@ export function createApp(state: AppState) {
     }),
   );
 
-  app.get("/api/models", (c) =>
-    c.json({
-      models: state.registry.list(),
+  app.get("/api/models", (c) => {
+    const user = c.get("user");
+    const global: ModelInfo[] = state.registry
+      .list()
+      .map((m) => ({ ...m, scope: "global" as const }));
+    const mine: ModelInfo[] = user
+      ? state.userProviders.list(user.id).flatMap((p) =>
+          p.models.map((m) => ({
+            ref: `mine/${p.id}/${m.id}`,
+            provider: "mine",
+            model: m.id,
+            label: `${p.label} · ${m.label ?? m.id}`,
+            scope: "mine" as const,
+            vision: m.vision === true,
+          })),
+        )
+      : [];
+    return c.json({
+      models: [...global, ...mine],
       local: state.runtime.list(),
       runtime: state.runtime.status(),
-    }),
-  );
+    });
+  });
 
   app.get("/api/hardware", async (c) => {
     const profile = await detectHardware({
@@ -448,20 +610,89 @@ export function createApp(state: AppState) {
         return c.json({ error: `"${file.name}" supera el límite de 20 MB` }, 400);
       }
       const filename = await uniqueFileName(dir, safeFileName(file.name));
-      await fsp.writeFile(
-        path.join(dir, filename),
-        Buffer.from(await file.arrayBuffer()),
+      const data = Buffer.from(await file.arrayBuffer());
+      await fsp.writeFile(path.join(dir, filename), data);
+      saved.push(
+        await describeAttachment({
+          dir,
+          filename,
+          displayName: file.name || filename,
+          data,
+          workspace: state.config.workspace,
+          sessionId: session.id,
+        }),
       );
-      saved.push({
-        name: file.name || filename,
-        path: path.posix.join(".fragua", "uploads", session.id, filename),
-        size: file.size,
-      });
     }
     return c.json({ attachments: saved });
   });
 
-  /** Valida los adjuntos enviados en el chat y genera su extracto de texto. */
+  /**
+   * Inspecciona el archivo recién subido: detecta imágenes, extrae texto de
+   * PDFs y, si es un escaneo, renderiza sus primeras páginas para visión.
+   */
+  async function describeAttachment(opts: {
+    dir: string;
+    filename: string;
+    displayName: string;
+    data: Buffer;
+    workspace: string;
+    sessionId: string;
+  }): Promise<ChatAttachment> {
+    const { dir, filename, displayName, data, workspace, sessionId } = opts;
+    const rel = (name: string) =>
+      path.posix.join(".fragua", "uploads", sessionId, name);
+    const ext = path.extname(filename).toLowerCase();
+    const base: ChatAttachment = {
+      name: displayName,
+      path: rel(filename),
+      size: data.length,
+    };
+
+    if (IMAGE_EXTENSIONS.has(ext)) {
+      return { ...base, kind: "image", mime: imageMime(filename) };
+    }
+
+    if (ext === ".pdf") {
+      const text = await extractPdfText(data);
+      const preview = previewFromText(text.text);
+      if (preview) {
+        await fsp.writeFile(path.join(dir, `${filename}.txt`), text.text, "utf8");
+      }
+      const rendered = await renderPdfPages(data, filename, dir, workspace);
+      const attachment: ChatAttachment = {
+        ...base,
+        kind: "pdf",
+        mime: "application/pdf",
+        ...(preview ? { preview } : {}),
+        ...(text.pages || rendered.pages
+          ? { pages: text.pages || rendered.pages }
+          : {}),
+        ...(rendered.images.length ? { images: rendered.images } : {}),
+      };
+      // El PDF es caro de analizar: guardamos el resultado para los mensajes
+      // siguientes sin repetir la extracción.
+      await fsp
+        .writeFile(
+          path.join(dir, `${filename}.meta.json`),
+          JSON.stringify({
+            kind: attachment.kind,
+            mime: attachment.mime,
+            preview: attachment.preview,
+            pages: attachment.pages,
+            images: attachment.images,
+            extracted: Boolean(preview),
+          }),
+          "utf8",
+        )
+        .catch(() => undefined);
+      return attachment;
+    }
+
+    const preview = await readTextPreview(path.join(dir, filename), data.length);
+    return { ...base, kind: "text", ...(preview ? { preview } : {}) };
+  }
+
+  /** Valida los adjuntos enviados en el chat y recupera su metadatos. */
   async function collectAttachments(
     sessionId: string,
     requested: { name?: string; path?: string }[] | undefined,
@@ -485,11 +716,49 @@ export function createApp(state: AppState) {
         continue;
       }
       if (!info.isFile()) continue;
-      out.push({
+
+      const base: ChatAttachment = {
         name: typeof item.name === "string" && item.name ? item.name : path.basename(full),
         path: path.relative(state.config.workspace, full).split(path.sep).join("/"),
         size: info.size,
-        preview: await readTextPreview(full, info.size),
+      };
+      const meta = await readAttachmentMeta(uploadDir, path.basename(full));
+      if (meta) {
+        const images = safeUploadPaths(meta.images, uploadDir, state.config.workspace);
+        out.push({
+          ...base,
+          kind: meta.kind === "pdf" ? "pdf" : meta.kind === "image" ? "image" : "text",
+          ...(meta.mime ? { mime: meta.mime } : {}),
+          ...(meta.preview?.trim() ? { preview: meta.preview } : {}),
+          ...(typeof meta.pages === "number" ? { pages: meta.pages } : {}),
+          ...(images.length ? { images } : {}),
+        });
+        continue;
+      }
+
+      const ext = path.extname(full).toLowerCase();
+      if (IMAGE_EXTENSIONS.has(ext)) {
+        out.push({ ...base, kind: "image", mime: imageMime(full) });
+        continue;
+      }
+      if (ext === ".pdf") {
+        // PDF subido antes de este cambio: se extrae ahora (una sola vez).
+        const data = await fsp.readFile(full);
+        const text = await extractPdfText(data);
+        out.push({
+          ...base,
+          kind: "pdf",
+          mime: "application/pdf",
+          ...(previewFromText(text.text) ? { preview: previewFromText(text.text) } : {}),
+          ...(text.pages ? { pages: text.pages } : {}),
+        });
+        continue;
+      }
+      const preview = await readTextPreview(full, info.size);
+      out.push({
+        ...base,
+        kind: "text",
+        ...(preview ? { preview } : {}),
       });
     }
     return out;
@@ -515,11 +784,43 @@ export function createApp(state: AppState) {
     const model = body.model || session.model;
     const mode: Mode = body.mode === "plan" ? "plan" : body.mode === "build" ? "build" : session.mode;
 
-    let resolved: ReturnType<AppState["registry"]["resolve"]>;
+    let resolved: ReturnType<typeof resolveModel>;
     try {
-      resolved = state.registry.resolve(model);
+      resolved = resolveModel(model, c.get("user")?.id);
     } catch (err) {
       return c.json({ error: (err as Error).message }, 400);
+    }
+
+    const vision = resolved.info.vision === true;
+    for (const attachment of attachments) {
+      if (attachment.kind === "image" && !vision) {
+        return c.json(
+          {
+            error:
+              `El modelo "${resolved.info.label}" no tiene visión: no puede leer imágenes. ` +
+              `Elige un modelo marcado como visión en «Mi IA» o quita la imagen.`,
+          },
+          400,
+        );
+      }
+      if (attachment.kind === "pdf" && !attachment.preview?.trim()) {
+        if (!vision) {
+          return c.json(
+            {
+              error:
+                `"${attachment.name}" es un PDF escaneado (sin capa de texto). ` +
+                `Necesita un modelo con visión para leerlo como imágenes.`,
+            },
+            400,
+          );
+        }
+        if (!attachment.images?.length) {
+          return c.json(
+            { error: `No se pudieron renderizar las páginas de "${attachment.name}".` },
+            400,
+          );
+        }
+      }
     }
 
     state.sessions.append(session.id, {
@@ -551,6 +852,7 @@ export function createApp(state: AppState) {
           }),
           messages,
           tools: state.tools,
+          vision,
           ctx: {
             workspace: state.config.workspace,
             mode,
@@ -646,6 +948,84 @@ interface TreeEntry {
   path: string;
   type: "dir" | "file";
   children?: TreeEntry[];
+}
+
+const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"]);
+
+/** Extracto legible de un texto (máx. 60 líneas / 6000 caracteres). */
+function previewFromText(text: string): string | undefined {
+  const trimmed = text.trim();
+  if (!trimmed) return undefined;
+  return trimmed.split(/\r?\n/).slice(0, 60).join("\n").slice(0, 6000);
+}
+
+function isHttpUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:" || url.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function normalizeProviderModels(input: unknown): UserProviderModel[] {
+  if (!Array.isArray(input)) return [];
+  const out: UserProviderModel[] = [];
+  for (const raw of input) {
+    if (typeof raw === "string") {
+      const id = raw.trim();
+      if (id) out.push({ id });
+      continue;
+    }
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw as Record<string, unknown>;
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    if (!id) continue;
+    out.push({
+      id,
+      ...(typeof item.label === "string" && item.label ? { label: item.label } : {}),
+      ...(item.vision === true ? { vision: true } : {}),
+      ...(typeof item.context === "number" ? { context: item.context } : {}),
+    });
+  }
+  return out;
+}
+
+interface AttachmentMeta {
+  kind?: string;
+  mime?: string;
+  preview?: string;
+  pages?: number;
+  images?: string[];
+  extracted?: boolean;
+}
+
+async function readAttachmentMeta(
+  dir: string,
+  filename: string,
+): Promise<AttachmentMeta | undefined> {
+  try {
+    const raw = await fsp.readFile(path.join(dir, `${filename}.meta.json`), "utf8");
+    const data = JSON.parse(raw) as AttachmentMeta;
+    return data && typeof data === "object" ? data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Deja solo las rutas de imagen que están dentro de los uploads de la sesión. */
+function safeUploadPaths(
+  images: string[] | undefined,
+  uploadDir: string,
+  workspace: string,
+): string[] {
+  if (!Array.isArray(images)) return [];
+  return images.filter((image) => {
+    if (typeof image !== "string") return false;
+    const full = path.resolve(workspace, image);
+    const rel = path.relative(uploadDir, full);
+    return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+  });
 }
 
 /** Nombre de archivo inocuo: sin rutas ni caracteres reservados de Windows. */

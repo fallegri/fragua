@@ -27,9 +27,16 @@ export interface ChatAttachment {
   /** Ruta relativa al workspace, para que el agente pueda abrirlo. */
   path: string;
   size: number;
-  /** Primeras líneas del archivo (solo si es texto). */
+  /** Texto (se manda un extracto), imagen (visión) o PDF (texto + páginas). */
+  kind?: "text" | "image" | "pdf";
+  mime?: string;
+  /** Primeras líneas del archivo (solo si tiene texto). */
   preview?: string;
-}
+  /** PDF: total de páginas del documento. */
+  pages?: number;
+  /** PDF escaneado: páginas renderizadas a PNG (rutas en el workspace). */
+  images?: string[];
+};
 
 export type ChatMessage =
   | { role: "user"; text: string; attachments?: ChatAttachment[] }
@@ -76,6 +83,10 @@ export interface StreamRequest {
   temperature?: number;
   maxTokens?: number;
   signal: AbortSignal;
+  /** Raíz para resolver las rutas de los adjuntos (imágenes). */
+  workspace?: string;
+  /** Si el modelo acepta imágenes; si no, se omiten y se usa el texto. */
+  vision?: boolean;
 }
 
 export interface Provider {
@@ -89,6 +100,10 @@ export interface ModelInfo {
   model: string;
   label: string;
   local?: boolean;
+  /** `global`: catálogo del servidor; `mine`: endpoint del propio usuario. */
+  scope?: "global" | "mine";
+  /** El modelo acepta imágenes. */
+  vision?: boolean;
 }
 
 export type AgentEvent =

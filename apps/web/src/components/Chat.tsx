@@ -51,7 +51,10 @@ export function Chat({
                         className="attach-chip static"
                         title={attachment.path}
                       >
-                        📎 {attachment.name}
+                        {attachment.kind === "image" ? "🖼" : "📎"} {attachment.name}
+                        {attachment.kind === "pdf" && attachment.pages
+                          ? ` · ${attachment.pages} pág.`
+                          : ""}
                         <em>{formatBytes(attachment.size)}</em>
                       </span>
                     ))}

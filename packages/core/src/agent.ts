@@ -32,6 +32,8 @@ export interface RunOptions {
   ctx: AgentContext;
   maxSteps?: number;
   temperature?: number;
+  /** El modelo seleccionado acepta imágenes. */
+  vision?: boolean;
 }
 
 const MAX_MODEL_TOOL_RESULT = 30_000;
@@ -56,6 +58,8 @@ export async function runAgent(opts: RunOptions): Promise<string> {
       tools,
       signal: ctx.signal,
       temperature: opts.temperature,
+      workspace: ctx.workspace,
+      vision: opts.vision,
     })) {
       if (chunk.type === "text") {
         text += chunk.text;

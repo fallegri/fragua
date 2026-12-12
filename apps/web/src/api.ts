@@ -15,6 +15,9 @@ import type {
   Session,
   TreeNode,
   User,
+  UserProvider,
+  UserProviderKind,
+  UserProviderModel,
 } from "./types.js";
 
 async function json<T>(path: string, init?: RequestInit): Promise<T> {
@@ -104,6 +107,39 @@ export const api = {
       { method: "POST", body: form },
     );
   },
+  myProviders: () => json<{ providers: UserProvider[] }>("/api/me/providers"),
+  createProvider: (input: {
+    label: string;
+    kind: UserProviderKind;
+    baseUrl: string;
+    apiKey?: string;
+    models: UserProviderModel[];
+  }) =>
+    json<{ provider: UserProvider }>("/api/me/providers", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  updateProvider: (
+    id: string,
+    patch: Partial<{
+      label: string;
+      kind: UserProviderKind;
+      baseUrl: string;
+      apiKey: string;
+      models: UserProviderModel[];
+    }>,
+  ) =>
+    json<{ provider: UserProvider }>(`/api/me/providers/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  deleteProvider: (id: string) =>
+    json<{ ok: boolean }>(`/api/me/providers/${id}`, { method: "DELETE" }),
+  testProvider: (id: string) =>
+    json<{ ok: boolean; ms?: number; models?: string[]; error?: string; note?: string }>(
+      `/api/me/providers/${id}/test`,
+      { method: "POST" },
+    ),
   workspace: () => json<{ root: string; entries: TreeNode[] }>("/api/workspace"),
   downloadModel: (id: string) =>
     json<{ started: boolean }>(`/api/models/${id}/download`, { method: "POST" }),
@@ -163,7 +199,7 @@ export async function streamChat(
     body: JSON.stringify(body),
   });
   if (!res.ok || !res.body) {
-    throw new Error((await res.text().catch(() => "")) || `HTTP ${res.status}`);
+    throw new Error(errorMessage(await res.text().catch(() => "")) || `HTTP ${res.status}`);
   }
 
   const reader = res.body.getReader();

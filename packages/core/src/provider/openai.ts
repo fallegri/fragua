@@ -6,7 +6,11 @@ import type {
   Usage,
 } from "../types.js";
 import { parseToolArgs, sseLines } from "./sse.js";
-import { renderUserContent } from "../attachments.js";
+import {
+  attachmentImagePaths,
+  readAttachmentImages,
+  renderUserContent,
+} from "../attachments.js";
 
 interface OpenAIToolCallDelta {
   index?: number;
@@ -32,7 +36,12 @@ export class OpenAIProvider implements Provider {
     const body: Record<string, unknown> = {
       model,
       stream: true,
-      messages: toOpenAIMessages(req.system, req.messages),
+      messages: await toOpenAIMessages(
+        req.system,
+        req.messages,
+        req.workspace,
+        req.vision === true,
+      ),
     };
     if (req.tools.length) {
       body.tools = req.tools.map((t) => ({
@@ -48,12 +57,21 @@ export class OpenAIProvider implements Provider {
     if (req.temperature !== undefined) body.temperature = req.temperature;
     if (req.maxTokens !== undefined) body.max_tokens = req.maxTokens;
 
-    const res = await fetch(url, {
-      method: "POST",
-      headers: this.headers(),
-      body: JSON.stringify(body),
-      signal: req.signal,
-    });
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: "POST",
+        headers: this.headers(),
+        body: JSON.stringify(body),
+        signal: req.signal,
+      });
+    } catch (err) {
+      if (req.signal.aborted) throw err;
+      throw new Error(
+        `${this.id}: no se pudo conectar con ${this.baseURL} — ${(err as Error).message}. ` +
+          `¿Está encendido el equipo que sirve ese modelo y abierto el puerto?`,
+      );
+    }
 
     if (!res.ok || !res.body) {
       const detail = await res.text().catch(() => "");
@@ -144,18 +162,38 @@ function describeHttpError(
   return `${provider}: HTTP ${status} ${statusText} — ${detail.slice(0, 600)}`;
 }
 
-function toOpenAIMessages(
+async function toOpenAIMessages(
   system: string,
   messages: ChatMessage[],
-): Record<string, unknown>[] {
+  workspace?: string,
+  vision = false,
+): Promise<Record<string, unknown>[]> {
   const out: Record<string, unknown>[] = [];
   if (system) out.push({ role: "system", content: system });
   for (const m of messages) {
     if (m.role === "user") {
-      out.push({
-        role: "user",
-        content: renderUserContent(m.text, m.attachments),
-      });
+      const withImages = vision
+        ? (m.attachments ?? []).filter((a) => attachmentImagePaths(a).length)
+        : [];
+      if (!withImages.length) {
+        out.push({
+          role: "user",
+          content: renderUserContent(m.text, m.attachments),
+        });
+      } else {
+        const parts: Record<string, unknown>[] = [
+          { type: "text", text: renderUserContent(m.text, m.attachments) },
+        ];
+        for (const attachment of withImages) {
+          for (const image of await readAttachmentImages(attachment, workspace)) {
+            parts.push({
+              type: "image_url",
+              image_url: { url: `data:${image.mime};base64,${image.data}` },
+            });
+          }
+        }
+        out.push({ role: "user", content: parts });
+      }
     } else if (m.role === "assistant") {
       const msg: Record<string, unknown> = {
         role: "assistant",
