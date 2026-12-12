@@ -83,8 +83,8 @@ CREATE TABLE user_providers (
 
 ### 4.2 Capacidad
 
-- Cada modelo declara `vision: true|false`: los de «Mi IA» con un checkbox y el
-  catálogo local queda a `false` hasta F3.4.
+- Cada modelo declara `vision: true|false`: los de «Mi IA» con un checkbox y los
+  locales cuando el runtime carga un `mmproj` (Qwen3-VL ya viene así).
 - La UI muestra «· visión» en el selector de modelos.
 - Si el modelo no tiene visión, las imágenes y PDFs escaneados se rechazan con
   un mensaje claro; los PDFs digitales se responden con su texto.
@@ -114,12 +114,12 @@ de 8 KB. El texto completo queda en `.fragua/uploads/` para `read_file`.
 | **F3.1** | Providers por usuario: tabla, cifrado, CRUD `/api/me/providers`, registry por usuario, selector «Mi IA» en la UI | ✅ |
 | **F3.2** | Imágenes en el chat: `kind: image`, content parts en ambos providers, badge de visión, envío desde la UI | ✅ |
 | **F3.3** | PDF: extracción de texto (`unpdf`) + render de páginas (`pdfjs-dist` + canvas), decisión por capacidad | ✅ |
-| **F3.4** | `mmproj` en el runtime del servidor (cargar VL en la GPU del servidor, opcional) | ⏳ |
+| **F3.4** | `mmproj` en el runtime del servidor: Qwen3-VL desde el catálogo, visión local y descarga conjunta modelo + proyector | ✅ |
 | **F3.5** | Companion WebSocket (F5): sin puertos abiertos, IPs dinámicas | ⏳ |
 
-Orden recomendado: **F3.1 → F3.2 → F3.3**. Así el dev de frontend puede probar
-su Qwen3-VL en su PC en cuanto termine F3.2, y F3.3 añade los PDFs escaneados.
-F3.4 solo si además quieres VL en el servidor.
+Orden recomendado: **F3.1 → F3.2 → F3.3 → F3.4**. Así el dev de frontend puede
+probar su Qwen3-VL en su PC en cuanto termine F3.2, F3.3 añade los PDFs
+escaneados y F3.4 permite cargar el mismo VL en el servidor sin otra app.
 
 ## 6. Puesta en marcha en el PC del cliente
 
@@ -155,6 +155,14 @@ En Fragua: **Mi IA → Añadir endpoint** → `http://<ip-del-cliente>:8123/v1`,
 clave, y marcar el modelo como «visión». El modelo aparecerá como
 `mine/<slug>/Qwen3VL-4B-Instruct`.
 
+### Alternativa F3.4: VL en el servidor, sin otra app
+
+Si el modelo va a vivir en la máquina del servidor, ya no hace falta arrancarlo
+a mano: **⚙ Modelos locales → Qwen3-VL 4B → Descargar**. Fragua baja el GGUF y
+el `mmproj`, arranca `llama-server --model … --mmproj … --jinja` y publica el
+modelo como `local/qwen3-vl-4b-q4` con visión. Para un GGUF ya descargado, pega
+la ruta del modelo y del `mmproj` en «Usar un modelo ya descargado».
+
 ### Tamaño según GPU del cliente
 
 | VRAM | Modelo recomendado | Contexto |
@@ -187,6 +195,9 @@ clave, y marcar el modelo como «visión». El modelo aparecerá como
       páginas) y se avisa si el modelo no tiene visión.
 - [x] `npm run typecheck`, `smoke:api` y `build:web` en verde; smoke nuevo con
       dos usuarios y un endpoint simulado.
+- [x] El catálogo local descarga Qwen3-VL + `mmproj`, lo carga con `--mmproj` y
+      lo expone como `local/qwen3-vl-4b-q4` con visión; si falta el proyector,
+      el modelo no se marca como listo y la carga da un error claro.
 
 ## 8b. Implementación (estado)
 
@@ -204,6 +215,16 @@ Archivos principales:
   metadatos (`<archivo>.meta.json`) y validación de visión.
 - `apps/web/src/components/MyAIPanel.tsx`: alta/edición de endpoints y flag
   «visión».
+- `packages/runtime/src/catalog.ts`: entrada `qwen3-vl-4b-q4` y detección del
+  `mmproj-*.gguf` del repo.
+- `packages/runtime/src/store.ts`: `mmprojFile()`; «descargado» exige modelo y
+  proyector completos.
+- `packages/runtime/src/manager.ts`: descarga y valida los dos GGUF, y el
+  import acepta una ruta de `mmproj`.
+- `packages/runtime/src/supervisor.ts`: `buildLlamaArgs()` añade `--mmproj` y
+  falla con mensaje claro si falta.
+- `apps/server/src/state.ts`: el provider `local` se registra con `vision`
+  cuando el runtime está listo.
 
 Notas de comportamiento:
 
@@ -224,4 +245,5 @@ Notas de comportamiento:
 - OCR dedicado (Tesseract) para escaneos sin modelo de visión.
 - TLS, cuotas y auditoría por usuario.
 - Descargar modelos en el PC del cliente desde la UI: los gestiona el usuario
-  con llama.cpp; Fragua solo consume el endpoint.
+  con llama.cpp; Fragua solo consume el endpoint. (En el servidor sí se
+  descargan desde el panel, incluido el `mmproj`.)

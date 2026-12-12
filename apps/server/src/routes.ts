@@ -467,15 +467,19 @@ export function createApp(state: AppState) {
     const body = (await c.req.json().catch(() => ({}))) as {
       repo?: string;
       file?: string;
+      mmproj?: string;
       label?: string;
       context?: number;
+      vision?: boolean;
     };
     if (!body.repo) return c.json({ error: "falta repo" }, 400);
     const model = await state.runtime.addCustom({
       repo: body.repo,
       file: body.file,
+      mmproj: body.mmproj,
       label: body.label,
       context: body.context,
+      vision: body.vision,
     });
     return c.json({ model });
   });
@@ -488,6 +492,7 @@ export function createApp(state: AppState) {
   app.post("/api/models/import", async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as {
       path?: string;
+      mmprojPath?: string;
       label?: string;
       context?: number;
     };
@@ -495,6 +500,7 @@ export function createApp(state: AppState) {
     try {
       const model = await state.runtime.importModel({
         path: body.path,
+        mmprojPath: body.mmprojPath,
         label: body.label,
         context: body.context,
       });

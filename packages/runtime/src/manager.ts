@@ -1,13 +1,13 @@
 import { stat, rm, open } from "node:fs/promises";
 import path from "node:path";
-import { CATALOG, resolveHfFile, slugify } from "./catalog.js";
+import { CATALOG, resolveHfFile, resolveHfMmproj, slugify } from "./catalog.js";
 import {
   downloadFile,
   hfFileInfo,
   hfResolveUrl,
   sha256File,
 } from "./download.js";
-import { modelFile, ModelStore } from "./store.js";
+import { mmprojFile, modelFile, ModelStore } from "./store.js";
 import { LlamaSupervisor, probeToolCalling } from "./supervisor.js";
 import type { LocalModel, RuntimeStatus } from "./types.js";
 
@@ -83,77 +83,95 @@ export class RuntimeManager {
     const controller = new AbortController();
     this.downloading.set(id, controller);
     const dest = modelFile(this.opts.home, model);
+    const mmDest = mmprojFile(this.opts.home, model);
     const token = process.env.HF_TOKEN || process.env.HUGGING_FACE_HUB_TOKEN;
 
     this.store.upsert({ ...model, downloaded: false, progress: 0, error: undefined });
+
+    let mainReceived = 0;
+    let mmReceived = 0;
+    let lastEmit = 0;
 
     try {
       // Hugging Face exposes the exact LFS size and sha256; catalog sizes are
       // only approximate, so never trust the byte count from the catalogue.
       const hf = await hfFileInfo(model.repo, model.file, token);
-      let lastEmit = 0;
-      const onProgress = ({ received, total }: { received: number; total?: number }) => {
+      const hfMm = model.mmprojFile
+        ? await hfFileInfo(model.repo, model.mmprojFile, token)
+        : undefined;
+      const mainSize = hf.size ?? model.sizeBytes;
+      const mmSize = hfMm?.size ?? model.mmprojSizeBytes;
+      const total = (mainSize ?? 0) + (mmDest ? (mmSize ?? 0) : 0);
+
+      const emitProgress = () => {
         const now = Date.now();
+        const received = mainReceived + mmReceived;
         if (now - lastEmit < 400 && received !== total) return;
         lastEmit = now;
         this.emit({
           type: "model",
           model: {
             ...model,
-            sizeBytes: hf.size ?? model.sizeBytes,
-            progress: total ? Math.min(1, received / total) : undefined,
+            sizeBytes: mainSize ?? model.sizeBytes,
+            mmprojSizeBytes: mmSize,
+            progress: total > 0 ? Math.min(1, received / total) : undefined,
             downloaded: false,
             error: undefined,
           },
         });
       };
 
-      let lastError: Error | undefined;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          await downloadFile(
-            hfResolveUrl(model.repo, model.file),
-            dest,
-            onProgress,
-            controller.signal,
-            token,
-            hf.size ?? model.sizeBytes,
-          );
-          const actual = (await stat(dest)).size;
-          if (hf.size && actual !== hf.size) {
-            throw new Error(`Tamaño incorrecto: ${actual} de ${hf.size} bytes`);
-          }
-          if (!(await isGgufFile(dest))) {
-            throw new Error("El archivo descargado no es un GGUF válido");
-          }
-          if (hf.sha256 && (await sha256File(dest)) !== hf.sha256) {
-            throw new Error("La descarga no coincide con el checksum de Hugging Face");
-          }
-          lastError = undefined;
-          break;
-        } catch (err) {
-          lastError = err as Error;
-          // A resumed file with a corrupt tail can never be fixed by appending,
-          // so drop it and retry once from scratch.
-          await rm(dest, { force: true }).catch(() => undefined);
-          if (controller.signal.aborted) throw lastError;
-        }
+      await downloadGgufFile({
+        url: hfResolveUrl(model.repo, model.file),
+        dest,
+        expected: hf.size,
+        sha256: hf.sha256,
+        token,
+        signal: controller.signal,
+        onProgress: (received) => {
+          mainReceived = received;
+          emitProgress();
+        },
+      });
+      mainReceived = (await stat(dest)).size;
+      emitProgress();
+
+      if (mmDest && model.mmprojFile) {
+        await downloadGgufFile({
+          url: hfResolveUrl(model.repo, model.mmprojFile),
+          dest: mmDest,
+          expected: hfMm?.size,
+          sha256: hfMm?.sha256,
+          token,
+          signal: controller.signal,
+          onProgress: (received) => {
+            mmReceived = received;
+            emitProgress();
+          },
+        });
+        mmReceived = (await stat(mmDest)).size;
+        emitProgress();
       }
-      if (lastError) throw lastError;
 
       const done: LocalModel = {
         ...model,
-        sizeBytes: hf.size ?? (await stat(dest)).size,
+        sizeBytes: (await stat(dest)).size,
+        ...(mmDest ? { mmprojSizeBytes: (await stat(mmDest)).size } : {}),
         downloaded: true,
         progress: 1,
+        mmprojMissing: false,
         error: undefined,
       };
       this.store.upsert(done);
       this.emit({ type: "model", model: done });
       return done;
     } catch (err) {
+      // Keep the exact size of the main file if it did finish, so a failed
+      // mmproj download does not look like a truncated model.
+      const mainStat = await stat(dest).catch(() => null);
       const failed: LocalModel = {
         ...model,
+        ...(mainStat ? { sizeBytes: mainStat.size } : {}),
         downloaded: false,
         progress: undefined,
         error: (err as Error).message,
@@ -173,18 +191,27 @@ export class RuntimeManager {
   async addCustom(input: {
     repo: string;
     file?: string;
+    mmproj?: string;
     label?: string;
     context?: number;
+    vision?: boolean;
   }): Promise<LocalModel> {
     const repo = input.repo.trim().replace(/^https:\/\/huggingface\.co\//, "");
     if (!repo.includes("/")) throw new Error("Formato esperado: usuario/repo");
     const file = input.file?.trim() || (await resolveHfFile(repo));
+    // Auto-detect the vision projector unless the user opted out. A repo that
+    // ships `mmproj-*.gguf` is a VL model: download it and declare vision.
+    let mmproj = input.mmproj?.trim() || undefined;
+    if (!mmproj && input.vision !== false) {
+      mmproj = await resolveHfMmproj(repo).catch(() => undefined);
+    }
     const model: LocalModel = {
       id: slugify(`${repo.split("/")[1]}-${file.replace(/\.gguf$/i, "")}`),
       label: input.label?.trim() || `${repo} · ${file}`,
       repo,
       file,
       context: input.context ?? 8192,
+      ...(mmproj ? { mmprojFile: mmproj, vision: true } : {}),
     };
     this.store.upsert(model);
     this.emit({ type: "model", model });
@@ -197,6 +224,7 @@ export class RuntimeManager {
    */
   async importModel(input: {
     path: string;
+    mmprojPath?: string;
     label?: string;
     context?: number;
   }): Promise<LocalModel> {
@@ -212,6 +240,21 @@ export class RuntimeManager {
         "El archivo no empieza por «GGUF»: está corrupto o no es un modelo de llama.cpp. " +
           "Vuelve a descargarlo (si pesa menos de lo esperado, se cortó la descarga).",
       );
+    }
+
+    let mmproj: string | undefined;
+    let mmprojSize: number | undefined;
+    if (input.mmprojPath?.trim()) {
+      mmproj = path.resolve(input.mmprojPath.trim().replace(/^"|"$/g, ""));
+      const mmprojInfo = await stat(mmproj).catch(() => null);
+      if (!mmprojInfo?.isFile()) throw new Error(`No existe el mmproj: ${mmproj}`);
+      if (!mmproj.toLowerCase().endsWith(".gguf")) {
+        throw new Error("El mmproj debe ser un archivo .gguf");
+      }
+      if (!(await isGgufFile(mmproj))) {
+        throw new Error("El mmproj no empieza por «GGUF»: está corrupto o no es válido");
+      }
+      mmprojSize = mmprojInfo.size;
     }
 
     const base = slugify(path.basename(file, path.extname(file))) || "model";
@@ -230,6 +273,13 @@ export class RuntimeManager {
       context: input.context ?? 8192,
       filePath: file,
       sizeBytes: info.size,
+      ...(mmproj
+        ? {
+            mmprojPath: mmproj,
+            mmprojSizeBytes: mmprojSize,
+            vision: true,
+          }
+        : {}),
     };
     this.store.upsert(model);
     this.emit({ type: "model", model: { ...model, downloaded: true } });
@@ -273,6 +323,50 @@ export class RuntimeManager {
     this.supervisor.setBinaryPath(binaryPath);
     this.emit({ type: "status", status: this.supervisor.status });
   }
+}
+
+/** Downloads one GGUF with validation, resuming and one clean retry. */
+async function downloadGgufFile(opts: {
+  url: string;
+  dest: string;
+  expected?: number;
+  sha256?: string;
+  token?: string;
+  signal?: AbortSignal;
+  onProgress: (received: number, total?: number) => void;
+}): Promise<void> {
+  let lastError: Error | undefined;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await downloadFile(
+        opts.url,
+        opts.dest,
+        ({ received, total }) => opts.onProgress(received, total ?? opts.expected),
+        opts.signal,
+        opts.token,
+        1,
+        opts.expected,
+      );
+      const actual = (await stat(opts.dest)).size;
+      if (opts.expected && actual !== opts.expected) {
+        throw new Error(`Tamaño incorrecto: ${actual} de ${opts.expected} bytes`);
+      }
+      if (!(await isGgufFile(opts.dest))) {
+        throw new Error("El archivo descargado no es un GGUF válido");
+      }
+      if (opts.sha256 && (await sha256File(opts.dest)) !== opts.sha256) {
+        throw new Error("La descarga no coincide con el checksum de Hugging Face");
+      }
+      return;
+    } catch (err) {
+      lastError = err as Error;
+      // A resumed file with a corrupt tail can never be fixed by appending,
+      // so drop it and retry once from scratch.
+      await rm(opts.dest, { force: true }).catch(() => undefined);
+      if (opts.signal?.aborted) throw lastError;
+    }
+  }
+  throw lastError ?? new Error("La descarga falló");
 }
 
 /** GGUF files start with the ASCII magic `GGUF`. */

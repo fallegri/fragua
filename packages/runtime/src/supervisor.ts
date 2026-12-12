@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { findFile } from "./binary.js";
-import { modelFile } from "./store.js";
+import { mmprojFile, modelFile } from "./store.js";
 import type { LocalModel, RuntimeStatus } from "./types.js";
 
 export interface SupervisorOptions {
@@ -13,6 +13,34 @@ export interface SupervisorOptions {
   ngl?: number;
   context?: number;
   onLog?: (line: string) => void;
+}
+
+export interface LlamaArgsOptions {
+  /** Absolute path of the main GGUF. */
+  model: string;
+  /** Absolute path of the vision projector, when the model has one. */
+  mmproj?: string;
+  port: number;
+  context: number;
+  ngl: number;
+}
+
+/** Args for llama-server; separated so they can be tested without a binary. */
+export function buildLlamaArgs(opts: LlamaArgsOptions): string[] {
+  const args = [
+    "--model",
+    opts.model,
+    "--host",
+    "127.0.0.1",
+    "--port",
+    String(opts.port),
+    "--jinja",
+    "--ctx-size",
+    String(opts.context),
+  ];
+  if (opts.mmproj) args.push("--mmproj", opts.mmproj);
+  args.push("-ngl", String(opts.ngl));
+  return args;
 }
 
 export class LlamaSupervisor {
@@ -57,20 +85,22 @@ export class LlamaSupervisor {
     const file = modelFile(this.opts.home, model);
     if (!existsSync(file)) throw new Error(`El modelo ${model.id} no está descargado`);
 
+    const mmproj = mmprojFile(this.opts.home, model);
+    if (mmproj && !existsSync(mmproj)) {
+      throw new Error(
+        `Falta el mmproj de ${model.id} (es un modelo con visión): ` +
+          "vuelve a descargar el modelo o importa el mmproj junto al GGUF.",
+      );
+    }
+
     const port = await findFreePort(this.opts.port ?? 8123);
-    const args = [
-      "--model",
-      file,
-      "--host",
-      "127.0.0.1",
-      "--port",
-      String(port),
-      "--jinja",
-      "--ctx-size",
-      String(model.context || this.opts.context || 8192),
-      "-ngl",
-      String(this.opts.ngl ?? 99),
-    ];
+    const args = buildLlamaArgs({
+      model: file,
+      mmproj,
+      port,
+      context: model.context || this.opts.context || 8192,
+      ngl: this.opts.ngl ?? 99,
+    });
 
     this.status = { state: "loading", modelId: model.id, port, log: [] };
     this.log(`$ ${binary} ${args.join(" ")}`);

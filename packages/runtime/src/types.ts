@@ -9,9 +9,19 @@ export interface LocalModel {
   sizeBytes?: number;
   /** Absolute path of a GGUF the user already has on disk. */
   filePath?: string;
+  /** mmproj GGUF inside the HuggingFace repo (vision encoder). */
+  mmprojFile?: string;
+  /** Absolute path of an mmproj the user already has on disk. */
+  mmprojPath?: string;
+  /** Approximate or exact size of the mmproj file. */
+  mmprojSizeBytes?: number;
+  /** The model accepts images (requires a loaded mmproj). */
+  vision?: boolean;
   downloaded?: boolean;
   /** Imported file no longer exists on disk. */
   missing?: boolean;
+  /** Main GGUF is present but its mmproj is missing or incomplete. */
+  mmprojMissing?: boolean;
   progress?: number;
   error?: string;
 }

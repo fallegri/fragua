@@ -102,6 +102,13 @@ primera vez.
 3. Pulsa **Cargar**. El modelo aparece como `local/<id>` y el agente lo usa
    como cualquier otro.
 
+El catálogo incluye **Qwen3-VL 4B** (`Qwen/Qwen3-VL-4B-Instruct-GGUF`). Al
+añadirlo descarga también su `mmproj`, arranca `llama-server --mmproj` y lo
+marca como **visión**: sirve para adjuntar imágenes y PDFs escaneados sin
+instalar Ollama ni LM Studio. Si prefieres un GGUF que ya tienes, pega la ruta
+del modelo y la del `mmproj` en el mismo formulario. El panel avisa si falta el
+`mmproj` y calcula la VRAM sumando ambos archivos.
+
 Flujo verificado con un GGUF real: descarga del motor (39 MB Vulkan),
 extracción, carga, chat y liberación de VRAM.
 
@@ -146,9 +153,10 @@ scripts/           init-config, smokes
 ```bash
 npm run init         # crea %APPDATA%\fragua\config.json
 npm run typecheck    # TS en los 4 paquetes
-npm run smoke        # tools: read/write/edit/glob/grep/bash + path jail
-npm run smoke:agent  # loop del agente, plan/build y aprobaciones (LLM simulado)
-npm run smoke:api    # API + SSE + persistencia + Mi IA + PDF/visión de punta a punta
+npm run smoke         # tools: read/write/edit/glob/grep/bash + path jail
+npm run smoke:runtime # catálogo, args de llama-server, mmproj y store
+npm run smoke:agent   # loop del agente, plan/build y aprobaciones (LLM simulado)
+npm run smoke:api     # API + SSE + persistencia + Mi IA + PDF/visión de punta a punta
 npm run check        # todo lo anterior
 npm run build:web    # UI estática; el server la sirve en :7317
 ```
@@ -167,6 +175,7 @@ npm run build:web    # UI estática; el server la sirve en :7317
 | F1 · equipo en LAN (auth, proyectos y miembros) | ✅ |
 | F1b · sesiones por usuario + adjuntos en el chat | ✅ |
 | F3 · Mi IA por usuario + visión + PDFs | ✅ |
+| F3.4 · VL local (Qwen3-VL + `mmproj` en el runtime) | ✅ |
 
 ## Notas
 

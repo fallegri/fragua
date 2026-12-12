@@ -40,11 +40,12 @@ export function ModelsPanel({
   onUnload: () => void;
   onDelete: (id: string) => void;
   onCustom: (repo: string) => void;
-  onImport: (path: string) => void;
+  onImport: (path: string, mmprojPath?: string) => void;
   onInstall: (backend: Backend) => void;
 }) {
   const [repo, setRepo] = useState("");
   const [ggufPath, setGgufPath] = useState("");
+  const [mmprojPath, setMmprojPath] = useState("");
   const [backend, setBackend] = useState<Backend>("auto");
   const [showLogs, setShowLogs] = useState(false);
   const [provider, setProvider] = useState<ProviderKind>("openai");
@@ -52,6 +53,8 @@ export function ModelsPanel({
   if (!open) return null;
 
   const pathReady = ggufPath.trim().toLowerCase().endsWith(".gguf");
+  const mmprojReady =
+    !mmprojPath.trim() || mmprojPath.trim().toLowerCase().endsWith(".gguf");
 
   return (
     <div className="overlay" onClick={onClose}>
@@ -173,6 +176,7 @@ export function ModelsPanel({
                 <div className="model-info">
                   <div className="model-name">
                     <span>{m.label}</span>
+                    {m.vision && <span className="pill ok">visión</span>}
                     {fit && (
                       <span
                         className={`pill ${
@@ -203,6 +207,11 @@ export function ModelsPanel({
                   {m.filePath && (
                     <div className="muted small ellipsis" title={m.filePath}>
                       {m.filePath}
+                    </div>
+                  )}
+                  {(m.mmprojFile || m.mmprojPath) && (
+                    <div className="muted small ellipsis" title={m.mmprojPath ?? m.mmprojFile}>
+                      mmproj: {m.mmprojPath ?? m.mmprojFile}
                     </div>
                   )}
                   {m.missing && (
@@ -253,19 +262,29 @@ export function ModelsPanel({
               value={ggufPath}
               onChange={(e) => setGgufPath(e.target.value)}
             />
+          </div>
+          <div className="row gap wrap">
+            <input
+              className="input"
+              placeholder="C:\ruta\al\mmproj.gguf (opcional, para visión)"
+              value={mmprojPath}
+              onChange={(e) => setMmprojPath(e.target.value)}
+            />
             <button
               className="btn"
-              disabled={!pathReady}
+              disabled={!pathReady || !mmprojReady}
               onClick={() => {
-                onImport(ggufPath.trim());
+                onImport(ggufPath.trim(), mmprojPath.trim() || undefined);
                 setGgufPath("");
+                setMmprojPath("");
               }}
             >
               Añadir
             </button>
           </div>
           <p className="muted small">
-            El archivo se usa en su sitio: no se copia ni se mueve. Debe ser <code>.gguf</code>.
+            Los archivos se usan en su sitio: no se copian ni se mueven. Si añades el
+            <code> mmproj</code>, el modelo se marca como visión.
           </p>
         </div>
 
@@ -319,7 +338,9 @@ export function ModelsPanel({
             </button>
           </div>
           <p className="muted small">
-            Se elige automáticamente la cuantización Q4_K_M si existe.
+            Se elige automáticamente la cuantización Q4_K_M. Si el repo incluye un
+            <code> mmproj-*.gguf</code> (modelos VL), también se descarga y se marca
+            como visión.
           </p>
         </div>
       </div>

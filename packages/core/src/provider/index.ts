@@ -11,7 +11,7 @@ export class Registry {
   add(
     provider: Provider,
     models: string[],
-    opts: { local?: boolean } = {},
+    opts: { local?: boolean; vision?: boolean } = {},
   ): void {
     this.providers.set(provider.id, provider);
     for (const model of models) {
@@ -23,6 +23,7 @@ export class Registry {
         model,
         label: opts.local ? `${model} (local)` : `${provider.id} · ${model}`,
         local: opts.local,
+        ...(opts.vision ? { vision: true } : {}),
       });
     }
   }

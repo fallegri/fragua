@@ -11,6 +11,13 @@ export function modelFile(home: string, model: LocalModel): string {
   return path.join(modelsDir(home), model.id, path.basename(model.file));
 }
 
+/** Local path of the mmproj (vision encoder), if the model declares one. */
+export function mmprojFile(home: string, model: LocalModel): string | undefined {
+  if (model.mmprojPath) return model.mmprojPath;
+  if (!model.mmprojFile) return undefined;
+  return path.join(modelsDir(home), model.id, path.basename(model.mmprojFile));
+}
+
 export class ModelStore {
   private file: string;
   private models: LocalModel[] = [];
@@ -43,13 +50,40 @@ export class ModelStore {
           sizeOk = false;
         }
       }
+
+      const mmproj = mmprojFile(this.home, m);
+      const needsMmproj = Boolean(mmproj);
+      const mmprojExists = mmproj ? existsSync(mmproj) : true;
+      let mmprojSizeOk = true;
+      let mmprojActual = 0;
+      // A half-downloaded mmproj makes the model unusable for vision: the
+      // supervisor refuses to load it and asks for a re-download.
+      if (mmprojExists && mmproj && !m.mmprojPath && m.mmprojSizeBytes) {
+        try {
+          mmprojActual = statSync(mmproj).size;
+          mmprojSizeOk = mmprojActual === m.mmprojSizeBytes;
+        } catch {
+          mmprojSizeOk = false;
+        }
+      }
+      const mmprojOk = mmprojExists && mmprojSizeOk;
+      const mmprojMissing = needsMmproj && exists && !mmprojOk;
+
+      let error = m.error;
+      if (!sizeOk) {
+        error = `Archivo incompleto: ${actual} de ${m.sizeBytes} bytes`;
+      } else if (mmprojMissing && !mmprojExists) {
+        error = "Falta el mmproj (visión): vuelve a descargar el modelo";
+      } else if (mmprojMissing) {
+        error = `mmproj incompleto: ${mmprojActual} de ${m.mmprojSizeBytes} bytes`;
+      }
+
       return {
         ...m,
-        downloaded: exists && sizeOk,
+        downloaded: exists && sizeOk && mmprojOk,
         missing: Boolean(m.filePath) && !exists,
-        error: sizeOk
-          ? m.error
-          : `Archivo incompleto: ${actual} de ${m.sizeBytes} bytes`,
+        mmprojMissing,
+        error,
       };
     });
   }

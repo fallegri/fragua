@@ -148,15 +148,15 @@ export const api = {
   unloadModel: () => json<{ ok: boolean }>("/api/models/unload", { method: "POST" }),
   deleteModel: (id: string) =>
     json<{ ok: boolean }>(`/api/models/${id}`, { method: "DELETE" }),
-  customModel: (repo: string) =>
+  customModel: (repo: string, mmproj?: string) =>
     json<{ model: LocalModel }>("/api/models/custom", {
       method: "POST",
-      body: JSON.stringify({ repo }),
+      body: JSON.stringify({ repo, mmproj }),
     }),
-  importModel: (path: string, label?: string) =>
+  importModel: (path: string, mmprojPath?: string, label?: string) =>
     json<{ model: LocalModel }>("/api/models/import", {
       method: "POST",
-      body: JSON.stringify({ path, label }),
+      body: JSON.stringify({ path, mmprojPath, label }),
     }),
   installBinary: (backend: "auto" | "cuda" | "vulkan" | "cpu" = "auto") =>
     json<{ started: boolean }>("/api/models/binary/install", {

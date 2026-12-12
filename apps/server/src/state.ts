@@ -81,10 +81,11 @@ export class AppState {
   }): void {
     this.registry.removeProvider("local");
     if (status.state === "ready" && status.baseURL && status.modelId) {
+      const model = this.runtime.get(status.modelId);
       this.registry.add(
         new OpenAIProvider("local", status.baseURL, "local"),
         [status.modelId],
-        { local: true },
+        { local: true, vision: model?.vision === true },
       );
     }
   }

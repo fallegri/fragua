@@ -29,15 +29,43 @@ export const CATALOG: LocalModel[] = [
     context: 8192,
     sizeBytes: 2_020_000_000,
   },
+  {
+    id: "qwen3-vl-4b-q4",
+    label: "Qwen3-VL 4B · Q4_K_M",
+    repo: "Qwen/Qwen3-VL-4B-Instruct-GGUF",
+    file: "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
+    mmprojFile: "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf",
+    context: 8192,
+    sizeBytes: 2_400_000_000,
+    mmprojSizeBytes: 500_000_000,
+    vision: true,
+  },
 ];
 
-export async function listHfGguf(repo: string): Promise<string[]> {
+async function listHfFiles(repo: string): Promise<string[]> {
   const res = await fetch(`https://huggingface.co/api/models/${repo}`);
   if (!res.ok) throw new Error(`HuggingFace HTTP ${res.status} para ${repo}`);
   const json = (await res.json()) as { siblings?: { rfilename: string }[] };
-  return (json.siblings ?? [])
-    .map((s) => s.rfilename)
-    .filter((f) => f.toLowerCase().endsWith(".gguf") && !/mmproj/i.test(f));
+  return (json.siblings ?? []).map((s) => s.rfilename);
+}
+
+export async function listHfGguf(repo: string): Promise<string[]> {
+  return (await listHfFiles(repo)).filter(
+    (f) => f.toLowerCase().endsWith(".gguf") && !/mmproj/i.test(f),
+  );
+}
+
+/** Vision projector shipped next to the model, if the repo has one. */
+export async function resolveHfMmproj(repo: string): Promise<string | undefined> {
+  const files = (await listHfFiles(repo)).filter(
+    (f) => f.toLowerCase().endsWith(".gguf") && /^mmproj[-_.]/i.test(f),
+  );
+  const lower = (f: string) => f.toLowerCase();
+  return (
+    files.find((f) => lower(f).includes("q8_0")) ??
+    files.find((f) => lower(f).includes("f16")) ??
+    files[0]
+  );
 }
 
 /** Pick the best default quantization from a repo (Q4_K_M > Q4_K_S > any). */

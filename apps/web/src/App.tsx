@@ -403,10 +403,10 @@ export default function App() {
     setInfo(next);
   };
 
-  const importModel = async (filePath: string) => {
+  const importModel = async (filePath: string, mmprojPath?: string) => {
     setPanelError(null);
     try {
-      await api.importModel(filePath);
+      await api.importModel(filePath, mmprojPath);
       await refreshModels();
     } catch (err) {
       setPanelError((err as Error).message);
@@ -785,7 +785,7 @@ export default function App() {
             .then(() => refreshModels())
             .catch((err) => setPanelError((err as Error).message));
         }}
-        onImport={(path) => void importModel(path)}
+        onImport={(path, mmprojPath) => void importModel(path, mmprojPath)}
         onInstall={(backend) => void installBinary(backend)}
       />
 

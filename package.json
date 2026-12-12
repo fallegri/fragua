@@ -16,11 +16,12 @@
     "build:web": "npm run build -w @fragua/web",
     "typecheck": "tsc -p packages/core --noEmit && tsc -p packages/runtime --noEmit && tsc -p apps/server --noEmit && tsc -p apps/web --noEmit",
     "smoke": "tsx scripts/smoke.ts",
+    "smoke:runtime": "tsx scripts/smoke-runtime.ts",
     "smoke:agent": "tsx scripts/smoke-agent.ts",
     "smoke:api": "tsx scripts/smoke-api.ts",
     "init": "tsx scripts/init-config.ts",
     "hw": "tsx scripts/hw-check.ts",
-    "check": "npm run typecheck && npm run smoke && npm run smoke:agent && npm run smoke:api"
+    "check": "npm run typecheck && npm run smoke && npm run smoke:runtime && npm run smoke:agent && npm run smoke:api"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

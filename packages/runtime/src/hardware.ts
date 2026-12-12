@@ -180,7 +180,7 @@ export function buildReport(profile: HardwareProfile, models: LocalModel[]): Har
   const overhead = 0.8 * GiB;
 
   const fits: ModelFit[] = models.map((m) => {
-    const size = m.sizeBytes ?? 4 * GiB;
+    const size = (m.sizeBytes ?? 4 * GiB) + (m.mmprojSizeBytes ?? 0);
     const weights = size * 1.05;
     const kv = kvPer1kTokens(size);
     const needAt = (ctx: number) => weights + kv * (ctx / 1000) + overhead;

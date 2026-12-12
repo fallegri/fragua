@@ -68,8 +68,13 @@ export interface LocalModel {
   context: number;
   sizeBytes?: number;
   filePath?: string;
+  mmprojFile?: string;
+  mmprojPath?: string;
+  mmprojSizeBytes?: number;
+  vision?: boolean;
   downloaded?: boolean;
   missing?: boolean;
+  mmprojMissing?: boolean;
   progress?: number;
   error?: string;
 }
