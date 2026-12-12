@@ -8,6 +8,7 @@ import { Sidebar } from "./components/Sidebar.js";
 import type {
   AgentEvent,
   AuthState,
+  ChatAttachment,
   ChatMessage,
   HardwareReport,
   Info,
@@ -44,6 +45,8 @@ export default function App() {
   const [mode, setMode] = useState<Mode>("build");
   const [model, setModel] = useState("");
   const [input, setInput] = useState("");
+  const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [panelError, setPanelError] = useState<string | null>(null);
   const [hardware, setHardware] = useState<HardwareReport | null>(null);
@@ -55,6 +58,7 @@ export default function App() {
   const [members, setMembers] = useState<ProjectMember[]>([]);
   const [showMembers, setShowMembers] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
 
   const refreshSessions = useCallback(async () => {
     const { sessions: list } = await api.sessions();
@@ -164,37 +168,48 @@ export default function App() {
     setMode(session.mode);
     setModel(session.model);
     setItems(toItems(messages));
+    setAttachments([]);
   }, []);
+
+  /** Crea la sesión actual si aún no existe (al enviar o al adjuntar). */
+  const ensureSession = useCallback(async (): Promise<Session | null> => {
+    if (current) return current;
+    try {
+      const res = await api.createSession(model || info?.defaultModel || "", mode);
+      setCurrent(res.session);
+      setSessions((prev) => [res.session, ...prev]);
+      setItems([]);
+      return res.session;
+    } catch (err) {
+      setError((err as Error).message);
+      return null;
+    }
+  }, [current, model, mode, info]);
 
   const newSession = useCallback(async () => {
     const { session } = await api.createSession(model || info?.defaultModel || "", mode);
     setSessions((prev) => [session, ...prev]);
     setCurrent(session);
     setItems([]);
+    setAttachments([]);
     setError(null);
   }, [model, mode, info]);
 
   const send = useCallback(async () => {
     const text = input.trim();
-    if (!text || streaming) return;
+    const files = attachments;
+    if ((!text && !files.length) || streaming) return;
     setInput("");
     setError(null);
 
-    let session = current;
-    if (!session) {
-      try {
-        const res = await api.createSession(model, mode);
-        session = res.session;
-        setCurrent(session);
-        setSessions((prev) => [res.session, ...prev]);
-        setItems([]);
-      } catch (err) {
-        setError((err as Error).message);
-        return;
-      }
-    }
+    const session = await ensureSession();
+    if (!session) return;
 
-    setItems((prev) => [...prev, { kind: "user", text }]);
+    setItems((prev) => [
+      ...prev,
+      { kind: "user", text, ...(files.length ? { attachments: files } : {}) },
+    ]);
+    setAttachments([]);
     setStreaming(true);
 
     const onEvent = (event: AgentEvent) => {
@@ -248,7 +263,18 @@ export default function App() {
     };
 
     try {
-      await streamChat(session.id, { text, model: session.model, mode }, onEvent);
+      await streamChat(
+        session.id,
+        {
+          text,
+          model: session.model,
+          mode,
+          ...(files.length
+            ? { attachments: files.map((f) => ({ name: f.name, path: f.path })) }
+            : {}),
+        },
+        onEvent,
+      );
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -257,7 +283,35 @@ export default function App() {
       setApproval(null);
       void refreshSessions();
     }
-  }, [input, streaming, current, model, mode, refreshSessions]);
+  }, [input, attachments, streaming, ensureSession, mode, refreshSessions]);
+
+  const attachFiles = async (list: FileList | null) => {
+    if (!list?.length || uploading || streaming) return;
+    setError(null);
+    setUploading(true);
+    try {
+      const session = await ensureSession();
+      if (!session) return;
+      const { attachments: uploaded } = await api.uploadAttachments(
+        session.id,
+        Array.from(list),
+      );
+      const merged = [...attachments, ...uploaded];
+      if (merged.length > 5) {
+        setError("máximo 5 adjuntos por mensaje");
+      }
+      setAttachments(merged.slice(0, 5));
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setUploading(false);
+      if (fileRef.current) fileRef.current.value = "";
+    }
+  };
+
+  const removeAttachment = (target: ChatAttachment) => {
+    setAttachments((prev) => prev.filter((a) => a.path !== target.path));
+  };
 
   const respond = async (approved: boolean) => {
     if (!approval || !runId) return;
@@ -295,6 +349,7 @@ export default function App() {
     if (current?.id === id) {
       setCurrent(null);
       setItems([]);
+      setAttachments([]);
     }
   };
 
@@ -408,6 +463,7 @@ export default function App() {
     setCurrent(null);
     setItems([]);
     setSessions([]);
+    setAttachments([]);
   };
 
   if (!auth) {
@@ -581,30 +637,69 @@ export default function App() {
         )}
 
         <footer className="composer">
-          <textarea
-            ref={inputRef}
-            rows={1}
-            className="textarea"
-            placeholder="Pide algo… (Enter envía, Shift+Enter salto de línea)"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                void send();
-              }
-            }}
-            disabled={streaming}
-          />
-          {streaming ? (
-            <button className="btn danger" onClick={() => void cancel()}>
-              Cancelar
-            </button>
-          ) : (
-            <button className="btn primary" disabled={!input.trim()} onClick={() => void send()}>
-              Enviar
-            </button>
+          {attachments.length > 0 && (
+            <div className="attach-list">
+              {attachments.map((attachment) => (
+                <span className="attach-chip" key={attachment.path} title={attachment.path}>
+                  📎 {attachment.name}
+                  <button
+                    className="icon-btn"
+                    title="Quitar adjunto"
+                    onClick={() => removeAttachment(attachment)}
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+            </div>
           )}
+
+          <div className="composer-row">
+            <input
+              ref={fileRef}
+              type="file"
+              multiple
+              hidden
+              onChange={(e) => void attachFiles(e.target.files)}
+            />
+            <button
+              className="icon-btn attach-btn"
+              title="Adjuntar archivo (CSV, JSON, texto, código…)"
+              onClick={() => fileRef.current?.click()}
+              disabled={streaming || uploading}
+            >
+              {uploading ? "…" : "📎"}
+            </button>
+
+            <textarea
+              ref={inputRef}
+              rows={1}
+              className="textarea"
+              placeholder="Pide algo… (Enter envía, Shift+Enter salto de línea)"
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  void send();
+                }
+              }}
+              disabled={streaming}
+            />
+            {streaming ? (
+              <button className="btn danger" onClick={() => void cancel()}>
+                Cancelar
+              </button>
+            ) : (
+              <button
+                className="btn primary"
+                disabled={(!input.trim() && !attachments.length) || uploading}
+                onClick={() => void send()}
+              >
+                Enviar
+              </button>
+            )}
+          </div>
         </footer>
       </main>
 
@@ -685,7 +780,11 @@ function toItems(messages: ChatMessage[]): Item[] {
   const items: Item[] = [];
   for (const message of messages) {
     if (message.role === "user") {
-      items.push({ kind: "user", text: message.text });
+      items.push({
+        kind: "user",
+        text: message.text,
+        ...(message.attachments?.length ? { attachments: message.attachments } : {}),
+      });
     } else if (message.role === "assistant") {
       if (message.text?.trim()) items.push({ kind: "assistant", text: message.text });
       for (const call of message.toolCalls ?? []) {

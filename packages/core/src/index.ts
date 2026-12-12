@@ -1,4 +1,5 @@
 export * from "./types.js";
+export * from "./attachments.js";
 export * from "./config.js";
 export * from "./provider/index.js";
 export * from "./provider/openai.js";

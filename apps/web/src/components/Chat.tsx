@@ -41,7 +41,23 @@ export function Chat({
         if (item.kind === "user") {
           return (
             <div key={i} className="msg user">
-              <div className="bubble">{item.text}</div>
+              <div className="bubble">
+                {item.text && <div>{item.text}</div>}
+                {item.attachments?.length ? (
+                  <div className="msg-attachments">
+                    {item.attachments.map((attachment) => (
+                      <span
+                        key={attachment.path}
+                        className="attach-chip static"
+                        title={attachment.path}
+                      >
+                        📎 {attachment.name}
+                        <em>{formatBytes(attachment.size)}</em>
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
             </div>
           );
         }
@@ -66,4 +82,10 @@ export function Chat({
       <div ref={endRef} />
     </div>
   );
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }

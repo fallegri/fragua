@@ -41,6 +41,12 @@ export class AppState {
     this.registry = buildRegistry(this.config);
     this.sessions = new SessionStore(path.join(homeDir(), "sessions.db"));
     this.team = new TeamStore(path.join(homeDir(), "team.db"));
+
+    // Migración: si ya hay cuentas (instalación existente), las conversaciones
+    // anteriores a "sesiones por usuario" pasan al primer usuario (el owner).
+    const oldest = this.team.listUsers()[0];
+    if (oldest) this.sessions.adoptOrphans(oldest.id);
+
     this.authSecret = loadOrCreateSecret(path.join(homeDir(), "auth.key"));
     this.tools = createTools();
     this.runtime = new RuntimeManager({

@@ -39,6 +39,14 @@ arrancar). No hace falta instalar nada en sus máquinas.
   todos (cookie `httpOnly` firmada con HMAC; el logout revoca el token).
 - Cada usuario crea **proyectos** e invita por email a otros usuarios ya
   registrados, con rol `owner` · `admin` · `member`.
+- **El historial es privado**: cada cuenta ve solo sus sesiones. Las
+  conversaciones que ya existían antes de crear la primera cuenta pasan al
+  owner (migración automática, sin pérdidas).
+- **Adjuntar archivos al chat**: botón 📎 en el compositor. Los archivos se
+  guardan en `<workspace>/.fragua/uploads/<sesión>/` (máx. 20 MB y 5 por
+  mensaje para texto/CSV/JSON/código; el `.fragua/` está en `.gitignore`). El
+  modelo recibe un extracto inicial y la ruta para leer el resto con
+  `read_file`/`bash`, así no revienta el contexto con datasets grandes.
 
 Datos en `%APPDATA%\fragua` (`config.json`, `sessions.db`, `team.db`,
 `auth.key`). Si vienes de la versión `codeAI`, la carpeta se migra sola la
@@ -125,6 +133,7 @@ npm run build:web    # UI estática; el server la sirve en :7317
 | M4 · repo map + git + evals | ⏳ |
 | M5 · empaquetado Tauri | ⏳ |
 | F1 · equipo en LAN (auth, proyectos y miembros) | ✅ |
+| F1b · sesiones por usuario + adjuntos en el chat | ✅ |
 
 ## Notas
 

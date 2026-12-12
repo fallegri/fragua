@@ -15,8 +15,15 @@ export interface ToolCall {
   args: Record<string, unknown>;
 }
 
+export interface ChatAttachment {
+  name: string;
+  path: string;
+  size: number;
+  preview?: string;
+}
+
 export type ChatMessage =
-  | { role: "user"; text: string }
+  | { role: "user"; text: string; attachments?: ChatAttachment[] }
   | { role: "assistant"; text?: string; toolCalls?: ToolCall[] }
   | {
       role: "tool";
@@ -132,7 +139,7 @@ export interface TreeNode {
 }
 
 export type Item =
-  | { kind: "user"; text: string }
+  | { kind: "user"; text: string; attachments?: ChatAttachment[] }
   | { kind: "assistant"; text: string }
   | {
       kind: "tool";

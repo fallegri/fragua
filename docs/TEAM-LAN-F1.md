@@ -4,7 +4,8 @@ Plan de ejecución de la primera fase de [TEAM-LAN.md](./TEAM-LAN.md).
 
 > Objetivo: que **varios usuarios** entren desde la LAN, se autentiquen y
 > compartan **proyectos** con roles. El chat/sesiones existentes siguen
-> funcionando; el scoping de sesiones a proyecto llega en F2.
+> funcionando. Las sesiones son **privadas por usuario** (F1b); el scoping de
+> sesiones a proyecto y los worktrees por usuario llegan en F2.
 
 ## Decisiones de F1
 

@@ -6,6 +6,7 @@ import type {
   Usage,
 } from "../types.js";
 import { parseToolArgs, sseLines } from "./sse.js";
+import { renderUserContent } from "../attachments.js";
 
 type Block = Record<string, unknown>;
 
@@ -131,7 +132,7 @@ function toAnthropicMessages(messages: ChatMessage[]): Block[] {
 
   for (const m of messages) {
     if (m.role === "user") {
-      push("user", [{ type: "text", text: m.text }]);
+      push("user", [{ type: "text", text: renderUserContent(m.text, m.attachments) }]);
     } else if (m.role === "assistant") {
       const content: Block[] = [];
       if (m.text?.trim()) content.push({ type: "text", text: m.text });

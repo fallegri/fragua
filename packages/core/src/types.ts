@@ -20,8 +20,19 @@ export interface ToolResult {
   isError?: boolean;
 }
 
+/** Archivo que el usuario adjunta a un mensaje. */
+export interface ChatAttachment {
+  /** Nombre original del archivo. */
+  name: string;
+  /** Ruta relativa al workspace, para que el agente pueda abrirlo. */
+  path: string;
+  size: number;
+  /** Primeras líneas del archivo (solo si es texto). */
+  preview?: string;
+}
+
 export type ChatMessage =
-  | { role: "user"; text: string }
+  | { role: "user"; text: string; attachments?: ChatAttachment[] }
   | { role: "assistant"; text?: string; toolCalls?: ToolCall[] }
   | { role: "tool"; results: ToolResult[] };
 

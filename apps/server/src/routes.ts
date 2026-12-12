@@ -19,6 +19,7 @@ import {
   type ProjectRole,
   type TeamUser,
   type ToolCall,
+  type ChatAttachment,
 } from "@fragua/core";
 import { installLlamaServer, buildReport, detectHardware } from "@fragua/runtime";
 import { Run } from "./runs.js";
@@ -67,6 +68,19 @@ export function createApp(state: AppState) {
     return user;
   }
 
+  /**
+   * Sesión visible para quien hace la petición. Devuelve `undefined` también
+   * cuando existe pero es de otro usuario: no revelamos que existe.
+   */
+  function ownedSession(c: Context<Env>, id: string) {
+    const session = state.sessions.get(id);
+    if (!session) return undefined;
+    const user = c.get("user");
+    if (user) return session.ownerId === user.id ? session : undefined;
+    // Modo local (sin cuentas): solo las sesiones sin dueño.
+    return session.ownerId === null ? session : undefined;
+  }
+
   // Con al menos un usuario registrado, la API exige sesión. Sin usuarios se
   // mantiene el modo local actual (bootstrap).
   app.use("/api/*", async (c, next) => {
@@ -97,11 +111,14 @@ export function createApp(state: AppState) {
     if (state.team.getUserByEmail(email)) {
       return c.json({ error: "email ya registrado" }, 409);
     }
+    const firstUser = !state.team.hasUsers();
     const user = state.team.createUser({
       email,
       name: body.name ?? "",
       passwordHash: hashPassword(password),
     });
+    // Las conversaciones que ya existían sin cuentas pasan a ser del owner.
+    if (firstUser) state.sessions.adoptOrphans(user.id);
     issueSession(c, user.id);
     return c.json({ user }, 201);
   });
@@ -341,9 +358,15 @@ export function createApp(state: AppState) {
     return c.json({ started: true }, 202);
   });
 
-  app.get("/api/sessions", (c) => c.json({ sessions: state.sessions.list() }));
+  // --- Sesiones (cada usuario ve solo las suyas) ---------------------------
+
+  app.get("/api/sessions", (c) => {
+    const user = c.get("user");
+    return c.json({ sessions: state.sessions.list(user?.id ?? null) });
+  });
 
   app.post("/api/sessions", async (c) => {
+    const user = c.get("user");
     const body = (await c.req.json().catch(() => ({}))) as {
       model?: string;
       mode?: Mode;
@@ -353,19 +376,20 @@ export function createApp(state: AppState) {
       model: body.model || state.config.defaultModel,
       mode: body.mode === "plan" ? "plan" : "build",
       title: body.title,
+      ownerId: user?.id ?? null,
     });
     return c.json({ session }, 201);
   });
 
   app.get("/api/sessions/:id", (c) => {
-    const session = state.sessions.get(c.req.param("id"));
+    const session = ownedSession(c, c.req.param("id"));
     if (!session) return c.json({ error: "no encontrada" }, 404);
     return c.json({ session, messages: state.sessions.messages(session.id) });
   });
 
   app.patch("/api/sessions/:id", async (c) => {
     const id = c.req.param("id");
-    const session = state.sessions.get(id);
+    const session = ownedSession(c, id);
     if (!session) return c.json({ error: "no encontrada" }, 404);
     const body = (await c.req.json().catch(() => ({}))) as Partial<{
       title: string;
@@ -377,12 +401,102 @@ export function createApp(state: AppState) {
   });
 
   app.delete("/api/sessions/:id", (c) => {
-    state.sessions.delete(c.req.param("id"));
+    const id = c.req.param("id");
+    if (!ownedSession(c, id)) return c.json({ error: "no encontrada" }, 404);
+    state.sessions.delete(id);
+    // Los adjuntos viven en el workspace: se limpian con la sesión.
+    void fsp
+      .rm(path.join(state.config.workspace, ".fragua", "uploads", id), {
+        recursive: true,
+        force: true,
+      })
+      .catch(() => undefined);
     return c.json({ ok: true });
   });
 
+  const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+  const MAX_ATTACHMENTS = 5;
+
+  /**
+   * Sube archivos a `<workspace>/.fragua/uploads/<sesión>/`. Se guardan en el
+   * workspace a propósito: así el agente puede leerlos con read_file/bash.
+   */
+  app.post("/api/sessions/:id/attachments", async (c) => {
+    const session = ownedSession(c, c.req.param("id"));
+    if (!session) return c.json({ error: "no encontrada" }, 404);
+
+    let form: FormData;
+    try {
+      form = await c.req.formData();
+    } catch {
+      return c.json({ error: "se esperaba multipart/form-data" }, 400);
+    }
+    const files = form
+      .getAll("files")
+      .filter((value): value is File => typeof value !== "string");
+    if (!files.length) return c.json({ error: "no se recibió ningún archivo" }, 400);
+    if (files.length > MAX_ATTACHMENTS) {
+      return c.json({ error: `máximo ${MAX_ATTACHMENTS} archivos por mensaje` }, 400);
+    }
+
+    const dir = path.join(state.config.workspace, ".fragua", "uploads", session.id);
+    await fsp.mkdir(dir, { recursive: true });
+
+    const saved: ChatAttachment[] = [];
+    for (const file of files) {
+      if (file.size > MAX_UPLOAD_BYTES) {
+        return c.json({ error: `"${file.name}" supera el límite de 20 MB` }, 400);
+      }
+      const filename = await uniqueFileName(dir, safeFileName(file.name));
+      await fsp.writeFile(
+        path.join(dir, filename),
+        Buffer.from(await file.arrayBuffer()),
+      );
+      saved.push({
+        name: file.name || filename,
+        path: path.posix.join(".fragua", "uploads", session.id, filename),
+        size: file.size,
+      });
+    }
+    return c.json({ attachments: saved });
+  });
+
+  /** Valida los adjuntos enviados en el chat y genera su extracto de texto. */
+  async function collectAttachments(
+    sessionId: string,
+    requested: { name?: string; path?: string }[] | undefined,
+  ): Promise<ChatAttachment[]> {
+    if (!requested?.length) return [];
+    const uploadDir = path.join(state.config.workspace, ".fragua", "uploads", sessionId);
+    const out: ChatAttachment[] = [];
+
+    for (const item of requested.slice(0, MAX_ATTACHMENTS)) {
+      if (typeof item?.path !== "string") continue;
+      const full = path.resolve(state.config.workspace, item.path);
+      // Solo archivos subidos para ESTA sesión: evita leer rutas arbitrarias.
+      const relToUploads = path.relative(uploadDir, full);
+      if (!relToUploads || relToUploads.startsWith("..") || path.isAbsolute(relToUploads)) {
+        continue;
+      }
+      let info;
+      try {
+        info = await fsp.stat(full);
+      } catch {
+        continue;
+      }
+      if (!info.isFile()) continue;
+      out.push({
+        name: typeof item.name === "string" && item.name ? item.name : path.basename(full),
+        path: path.relative(state.config.workspace, full).split(path.sep).join("/"),
+        size: info.size,
+        preview: await readTextPreview(full, info.size),
+      });
+    }
+    return out;
+  }
+
   app.post("/api/sessions/:id/chat", async (c) => {
-    const session = state.sessions.get(c.req.param("id"));
+    const session = ownedSession(c, c.req.param("id"));
     if (!session) return c.json({ error: "no encontrada" }, 404);
     if ([...state.runs.values()].some((r) => r.sessionId === session.id)) {
       return c.json({ error: "ya hay una ejecución en curso" }, 409);
@@ -392,9 +506,11 @@ export function createApp(state: AppState) {
       text?: string;
       model?: string;
       mode?: Mode;
+      attachments?: { name?: string; path?: string }[];
     };
     const text = (body.text ?? "").trim();
-    if (!text) return c.json({ error: "mensaje vacío" }, 400);
+    const attachments = await collectAttachments(session.id, body.attachments);
+    if (!text && !attachments.length) return c.json({ error: "mensaje vacío" }, 400);
 
     const model = body.model || session.model;
     const mode: Mode = body.mode === "plan" ? "plan" : body.mode === "build" ? "build" : session.mode;
@@ -406,9 +522,14 @@ export function createApp(state: AppState) {
       return c.json({ error: (err as Error).message }, 400);
     }
 
-    state.sessions.append(session.id, { role: "user", text });
+    state.sessions.append(session.id, {
+      role: "user",
+      text,
+      ...(attachments.length ? { attachments } : {}),
+    });
     if (session.title === "Nueva sesión") {
-      state.sessions.update(session.id, { title: text.slice(0, 60), model, mode });
+      const title = text.slice(0, 60) || attachments.map((a) => a.name).join(", ").slice(0, 60);
+      state.sessions.update(session.id, { title, model, mode });
     } else if (model !== session.model || mode !== session.mode) {
       state.sessions.update(session.id, { model, mode });
     }
@@ -466,7 +587,9 @@ export function createApp(state: AppState) {
 
   app.post("/api/runs/:runId/approve", async (c) => {
     const run = state.runs.get(c.req.param("runId"));
-    if (!run) return c.json({ error: "run no encontrado" }, 404);
+    if (!run || !ownedSession(c, run.sessionId)) {
+      return c.json({ error: "run no encontrado" }, 404);
+    }
     const body = (await c.req.json().catch(() => ({}))) as {
       approvalId?: string;
       approved?: boolean;
@@ -478,7 +601,9 @@ export function createApp(state: AppState) {
 
   app.post("/api/runs/:runId/cancel", (c) => {
     const run = state.runs.get(c.req.param("runId"));
-    if (!run) return c.json({ error: "run no encontrado" }, 404);
+    if (!run || !ownedSession(c, run.sessionId)) {
+      return c.json({ error: "run no encontrado" }, 404);
+    }
     run.cancel();
     return c.json({ ok: true });
   });
@@ -521,6 +646,57 @@ interface TreeEntry {
   path: string;
   type: "dir" | "file";
   children?: TreeEntry[];
+}
+
+/** Nombre de archivo inocuo: sin rutas ni caracteres reservados de Windows. */
+function safeFileName(input: string): string {
+  const base = path.basename(input.replace(/\\/g, "/"));
+  const cleaned = base
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_")
+    .replace(/^\.+/, "")
+    .trim();
+  return (cleaned || "archivo").slice(0, 120);
+}
+
+/** Añade " (2)", " (3)"… si ya existe un archivo con ese nombre. */
+async function uniqueFileName(dir: string, name: string): Promise<string> {
+  const ext = path.extname(name);
+  const stem = name.slice(0, name.length - ext.length) || "archivo";
+  let candidate = name;
+  for (let i = 2; i < 1000; i++) {
+    try {
+      await fsp.access(path.join(dir, candidate));
+      candidate = `${stem} (${i})${ext}`;
+    } catch {
+      return candidate;
+    }
+  }
+  return `${stem} (${Date.now()})${ext}`;
+}
+
+/** Primeras líneas de un archivo de texto; `undefined` si es binario. */
+async function readTextPreview(
+  file: string,
+  size: number,
+): Promise<string | undefined> {
+  const length = Math.min(size, 8192);
+  if (!length) return undefined;
+  const handle = await fsp.open(file, "r");
+  try {
+    const buffer = Buffer.alloc(length);
+    await handle.read(buffer, 0, length, 0);
+    if (buffer.includes(0)) return undefined;
+    const text = buffer
+      .toString("utf8")
+      // Cortar en mitad de un carácter multibyte deja U+FFFD al final.
+      .replace(/\uFFFD/g, "")
+      .split(/\r?\n/)
+      .slice(0, 60)
+      .join("\n");
+    return text.slice(0, 6000);
+  } finally {
+    await handle.close();
+  }
 }
 
 async function tree(root: string, dir: string, depth: number): Promise<TreeEntry[]> {

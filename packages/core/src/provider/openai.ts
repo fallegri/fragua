@@ -6,6 +6,7 @@ import type {
   Usage,
 } from "../types.js";
 import { parseToolArgs, sseLines } from "./sse.js";
+import { renderUserContent } from "../attachments.js";
 
 interface OpenAIToolCallDelta {
   index?: number;
@@ -151,7 +152,10 @@ function toOpenAIMessages(
   if (system) out.push({ role: "system", content: system });
   for (const m of messages) {
     if (m.role === "user") {
-      out.push({ role: "user", content: m.text });
+      out.push({
+        role: "user",
+        content: renderUserContent(m.text, m.attachments),
+      });
     } else if (m.role === "assistant") {
       const msg: Record<string, unknown> = {
         role: "assistant",

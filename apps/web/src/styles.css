@@ -575,10 +575,65 @@ pre {
 /* ---------- composer ---------- */
 .composer {
   display: flex;
+  flex-direction: column;
   gap: 8px;
   padding: 12px 16px 18px;
   border-top: 1px solid var(--border);
   background: var(--panel);
+}
+
+.composer-row {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+}
+
+.attach-btn {
+  font-size: 18px;
+  padding: 10px 8px;
+  align-self: stretch;
+}
+
+.attach-btn:disabled {
+  opacity: 0.5;
+}
+
+.attach-list,
+.msg-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 12px;
+  overflow: hidden;
+}
+
+.attach-chip em {
+  color: var(--muted);
+  font-style: normal;
+}
+
+.attach-chip .icon-btn {
+  padding: 0 2px;
+}
+
+.msg-attachments {
+  margin-top: 8px;
+}
+
+.bubble .attach-chip {
+  white-space: nowrap;
 }
 
 .textarea {

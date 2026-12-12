@@ -1,6 +1,7 @@
 import type {
   AgentEvent,
   AuthState,
+  ChatAttachment,
   ChatMessage,
   HardwareReport,
   Info,
@@ -18,7 +19,9 @@ import type {
 
 async function json<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
-    headers: { "content-type": "application/json" },
+    // Con FormData el navegador debe poner el boundary: si forzamos
+    // application/json el multipart se rompe.
+    headers: init?.body instanceof FormData ? {} : { "content-type": "application/json" },
     ...init,
   });
   if (!res.ok) {
@@ -93,6 +96,14 @@ export const api = {
     }),
   deleteSession: (id: string) =>
     json<{ ok: boolean }>(`/api/sessions/${id}`, { method: "DELETE" }),
+  uploadAttachments: (sessionId: string, files: File[]) => {
+    const form = new FormData();
+    for (const file of files) form.append("files", file);
+    return json<{ attachments: ChatAttachment[] }>(
+      `/api/sessions/${sessionId}/attachments`,
+      { method: "POST", body: form },
+    );
+  },
   workspace: () => json<{ root: string; entries: TreeNode[] }>("/api/workspace"),
   downloadModel: (id: string) =>
     json<{ started: boolean }>(`/api/models/${id}/download`, { method: "POST" }),
@@ -138,7 +149,12 @@ export const api = {
 
 export async function streamChat(
   sessionId: string,
-  body: { text: string; model?: string; mode?: Mode },
+  body: {
+    text: string;
+    model?: string;
+    mode?: Mode;
+    attachments?: Pick<ChatAttachment, "name" | "path">[];
+  },
   onEvent: (event: AgentEvent) => void,
 ): Promise<void> {
   const res = await fetch(`/api/sessions/${sessionId}/chat`, {
