@@ -73,6 +73,7 @@ export interface LocalModel {
   mmprojSizeBytes?: number;
   vision?: boolean;
   downloaded?: boolean;
+  downloading?: boolean;
   missing?: boolean;
   mmprojMissing?: boolean;
   progress?: number;

@@ -1,8 +1,5 @@
 import { createHash } from "node:crypto";
-import { createWriteStream } from "node:fs";
-import { mkdir, rm, stat, truncate, writeFile } from "node:fs/promises";
-import { Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
+import { mkdir, open, rm, stat, truncate, writeFile } from "node:fs/promises";
 import type { DownloadProgress } from "./types.js";
 
 export function hfResolveUrl(repo: string, file: string): string {
@@ -98,7 +95,15 @@ export async function downloadFile(
   if (fileSize > 0) headers.range = `bytes=${fileSize}-`;
   if (token) headers.authorization = `Bearer ${token}`;
 
-  const res = await fetch(url, { headers, redirect: "follow" });
+  if (signal?.aborted) throw new Error("Descarga cancelada");
+
+  let res: Response;
+  try {
+    res = await fetch(url, { headers, redirect: "follow", signal });
+  } catch (err) {
+    if (signal?.aborted) throw new Error("Descarga cancelada");
+    throw new Error(`Descarga fallida: ${friendlyError(err)}`);
+  }
   if (!res.ok) {
     throw new Error(`Descarga fallida: HTTP ${res.status} ${res.statusText}`);
   }
@@ -112,22 +117,48 @@ export async function downloadFile(
     const expected =
       expectedSize ?? (declared ? fileSize + Number(declared) : undefined);
 
-    // Si falla a mitad, recuperamos el estado previo para poder reanudar.
+    // Si falla a mitad, conservamos el prefijo ya escrito para poder reanudar.
+    let received = fileSize;
     const restore = async (): Promise<void> => {
-      if (fileSize > 0) await truncate(dest, fileSize).catch(() => undefined);
+      if (received > 0) await truncate(dest, received).catch(() => undefined);
       else await rm(dest, { force: true }).catch(() => undefined);
     };
 
+    const reader = res.body.getReader();
+    const fh = await open(dest, fileSize > 0 ? "a" : "w");
+    let lastEmit = 0;
+    let failure: unknown;
+
     try {
-      await pipeline(
-        Readable.fromWeb(
-          res.body as unknown as Parameters<typeof Readable.fromWeb>[0],
-        ),
-        createWriteStream(dest, { flags: fileSize > 0 ? "a" : "w" }),
-      );
+      onProgress({ received, total: expected });
+      for (;;) {
+        if (signal?.aborted) throw new Error("Descarga cancelada");
+        const { done, value } = await reader.read();
+        if (done) break;
+        let offset = 0;
+        while (offset < value.byteLength) {
+          const { bytesWritten } = await fh.write(value, offset, value.byteLength - offset);
+          offset += bytesWritten;
+        }
+        received += value.byteLength;
+        // El manager ya limita los eventos SSE a ~400 ms; avisar aquí permite
+        // que la tarjeta muestre el porcentaje mientras el archivo crece.
+        const now = Date.now();
+        if (now - lastEmit >= 250) {
+          lastEmit = now;
+          onProgress({ received, total: expected });
+        }
+      }
     } catch (err) {
+      failure = err;
+    } finally {
+      await fh.close().catch(() => undefined);
+    }
+
+    if (failure) {
       await restore();
-      throw new Error(`Descarga interrumpida: ${friendlyError(err)}`);
+      if (signal?.aborted) throw new Error("Descarga cancelada");
+      throw new Error(`Descarga interrumpida: ${friendlyError(failure)}`);
     }
 
     const finalSize = (await stat(dest)).size;

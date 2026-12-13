@@ -18,6 +18,8 @@ export interface LocalModel {
   /** The model accepts images (requires a loaded mmproj). */
   vision?: boolean;
   downloaded?: boolean;
+  /** A download is running right now; `progress` is live. */
+  downloading?: boolean;
   /** Imported file no longer exists on disk. */
   missing?: boolean;
   /** Main GGUF is present but its mmproj is missing or incomplete. */

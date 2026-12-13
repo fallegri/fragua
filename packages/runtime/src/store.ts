@@ -71,7 +71,10 @@ export class ModelStore {
 
       let error = m.error;
       if (!sizeOk) {
-        error = `Archivo incompleto: ${actual} de ${m.sizeBytes} bytes`;
+        error =
+          m.error && m.error.startsWith("Descarga cancelada")
+            ? m.error
+            : `Archivo incompleto: ${actual} de ${m.sizeBytes} bytes`;
       } else if (mmprojMissing && !mmprojExists) {
         error = "Falta el mmproj (visión): vuelve a descargar el modelo";
       } else if (mmprojMissing) {

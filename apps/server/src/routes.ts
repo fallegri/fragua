@@ -443,6 +443,10 @@ export function createApp(state: AppState) {
 
   app.post("/api/models/:id/download", (c) => {
     const id = c.req.param("id");
+    if (!state.runtime.get(id)) return c.json({ error: `Modelo desconocido: ${id}` }, 404);
+    if (state.runtime.isDownloading(id)) {
+      return c.json({ error: "ya hay una descarga en curso" }, 409);
+    }
     void state.runtime.download(id).catch((err) => state.log(`descarga: ${err.message}`));
     return c.json({ started: true }, 202);
   });

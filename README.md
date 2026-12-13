@@ -99,6 +99,8 @@ primera vez.
    (elige `vulkan` si tienes una GTX 10xx; `auto` también elige Vulkan).
 2. Descarga un GGUF del catálogo, o pega la ruta de uno que ya tengas
    (se usa en su sitio, no se copia). Enlaces a Hugging Face dentro del panel.
+   La tarjeta muestra el porcentaje en vivo y permite **Cancelar**; al
+   reanudar continúa desde el byte donde se quedó.
 3. Pulsa **Cargar**. El modelo aparece como `local/<id>` y el agente lo usa
    como cualquier otro.
 

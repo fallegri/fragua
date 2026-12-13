@@ -146,6 +146,45 @@ const shortErr = await downloadFile(
 check("runtime: detecta descarga truncada", shortErr instanceof Error, shortErr?.message ?? "");
 http.close();
 
+// La descarga avisa del progreso mientras el archivo crece, no solo al acabar.
+const slow = createServer((_req, res) => {
+  res.writeHead(200, { "content-length": "1000" });
+  let sent = 0;
+  const timer = setInterval(() => {
+    const chunk = Math.min(300, 1000 - sent);
+    res.write(Buffer.alloc(chunk, 7));
+    sent += chunk;
+    if (sent >= 1000) {
+      clearInterval(timer);
+      res.end();
+    }
+  }, 150);
+  res.on("close", () => clearInterval(timer));
+});
+await new Promise<void>((resolve) => slow.listen(0, "127.0.0.1", resolve));
+const slowPort = (slow.address() as AddressInfo).port;
+const seen: number[] = [];
+await downloadFile(
+  `http://127.0.0.1:${slowPort}/x`,
+  path.join(rtHome, "slow.bin"),
+  ({ received }) => seen.push(received),
+  undefined,
+  undefined,
+  1,
+  1000,
+);
+slow.close();
+check(
+  "runtime: progreso de descarga en streaming",
+  seen.some((n) => n > 0 && n < 1000),
+  seen.join(","),
+);
+check(
+  "runtime: el progreso termina en el tamaño esperado",
+  seen.at(-1) === 1000,
+  seen.join(","),
+);
+
 // hardware: parser de llama-server + recomendación de modelos
 const devices = parseLlamaDevices(
   "Available devices:\n" +

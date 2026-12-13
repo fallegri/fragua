@@ -29,6 +29,8 @@ export class RuntimeManager {
   readonly supervisor: LlamaSupervisor;
   private listeners = new Set<(event: RuntimeEvent) => void>();
   private downloading = new Map<string, AbortController>();
+  /** Live progress (0..1) of the downloads currently running. */
+  private progress = new Map<string, number>();
 
   constructor(private readonly opts: ManagerOptions) {
     this.store = new ModelStore(opts.home);
@@ -64,11 +66,20 @@ export class RuntimeManager {
     }
     // A partial file is expected while a download is running; do not surface
     // it as an error ("incomplete") in that window.
-    return merged.map((m) =>
-      this.downloading.has(m.id)
-        ? { ...m, downloaded: false, error: undefined }
-        : m,
-    );
+    return merged.map((m) => {
+      if (!this.downloading.has(m.id)) return m;
+      return {
+        ...m,
+        downloaded: false,
+        downloading: true,
+        progress: this.progress.get(m.id) ?? 0,
+        error: undefined,
+      };
+    });
+  }
+
+  isDownloading(id: string): boolean {
+    return this.downloading.has(id);
   }
 
   get(id: string): LocalModel | undefined {
@@ -87,9 +98,15 @@ export class RuntimeManager {
     const token = process.env.HF_TOKEN || process.env.HUGGING_FACE_HUB_TOKEN;
 
     this.store.upsert({ ...model, downloaded: false, progress: 0, error: undefined });
+    this.progress.set(id, 0);
+    this.emit({
+      type: "model",
+      model: { ...model, downloaded: false, downloading: true, progress: 0, error: undefined },
+    });
 
     let mainReceived = 0;
     let mmReceived = 0;
+    let mainComplete = false;
     let lastEmit = 0;
 
     try {
@@ -108,13 +125,16 @@ export class RuntimeManager {
         const received = mainReceived + mmReceived;
         if (now - lastEmit < 400 && received !== total) return;
         lastEmit = now;
+        const progress = total > 0 ? Math.min(1, received / total) : undefined;
+        if (progress !== undefined) this.progress.set(id, progress);
         this.emit({
           type: "model",
           model: {
             ...model,
             sizeBytes: mainSize ?? model.sizeBytes,
             mmprojSizeBytes: mmSize,
-            progress: total > 0 ? Math.min(1, received / total) : undefined,
+            progress,
+            downloading: true,
             downloaded: false,
             error: undefined,
           },
@@ -134,6 +154,7 @@ export class RuntimeManager {
         },
       });
       mainReceived = (await stat(dest)).size;
+      mainComplete = true;
       emitProgress();
 
       if (mmDest && model.mmprojFile) {
@@ -158,6 +179,7 @@ export class RuntimeManager {
         sizeBytes: (await stat(dest)).size,
         ...(mmDest ? { mmprojSizeBytes: (await stat(mmDest)).size } : {}),
         downloaded: true,
+        downloading: false,
         progress: 1,
         mmprojMissing: false,
         error: undefined,
@@ -166,13 +188,14 @@ export class RuntimeManager {
       this.emit({ type: "model", model: done });
       return done;
     } catch (err) {
-      // Keep the exact size of the main file if it did finish, so a failed
-      // mmproj download does not look like a truncated model.
+      // Keep the exact size of the main file only if it did finish, so a failed
+      // mmproj does not look truncated and a cancelled partial never looks complete.
       const mainStat = await stat(dest).catch(() => null);
       const failed: LocalModel = {
         ...model,
-        ...(mainStat ? { sizeBytes: mainStat.size } : {}),
+        ...(mainComplete && mainStat ? { sizeBytes: mainStat.size } : {}),
         downloaded: false,
+        downloading: false,
         progress: undefined,
         error: (err as Error).message,
       };
@@ -181,6 +204,7 @@ export class RuntimeManager {
       throw err;
     } finally {
       this.downloading.delete(id);
+      this.progress.delete(id);
     }
   }
 
@@ -360,10 +384,11 @@ async function downloadGgufFile(opts: {
       return;
     } catch (err) {
       lastError = err as Error;
+      // Al cancelar, conservamos el parcial para poder reanudar más tarde.
+      if (opts.signal?.aborted) throw lastError;
       // A resumed file with a corrupt tail can never be fixed by appending,
       // so drop it and retry once from scratch.
       await rm(opts.dest, { force: true }).catch(() => undefined);
-      if (opts.signal?.aborted) throw lastError;
     }
   }
   throw lastError ?? new Error("La descarga falló");

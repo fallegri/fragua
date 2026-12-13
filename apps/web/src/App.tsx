@@ -149,7 +149,9 @@ export default function App() {
           const idx = prev.findIndex((m) => m.id === event.model.id);
           if (idx < 0) return [...prev, event.model];
           const next = [...prev];
-          next[idx] = { ...next[idx], ...event.model };
+          // Algunos campos (error, progress) se omiten al serializar `undefined`,
+          // así que reemplazamos la tarjeta entera para que no queden obsoletos.
+          next[idx] = event.model;
           return next;
         });
       } else {
@@ -770,7 +772,26 @@ export default function App() {
         onAnalyze={() => void analyzeHardware()}
         onDownload={(id) => {
           setPanelError(null);
-          void api.downloadModel(id).catch((err) => setPanelError((err as Error).message));
+          setLocalModels((prev) =>
+            prev.map((m) =>
+              m.id === id
+                ? { ...m, downloading: true, progress: 0, error: undefined }
+                : m,
+            ),
+          );
+          void api
+            .downloadModel(id)
+            .then(() => refreshModels())
+            .catch((err) => {
+              setPanelError((err as Error).message);
+              void refreshModels();
+            });
+        }}
+        onCancel={(id) => {
+          void api
+            .cancelModel(id)
+            .then(() => refreshModels())
+            .catch((err) => setPanelError((err as Error).message));
         }}
         onLoad={(id) => void loadModel(id)}
         onUnload={() => void api.unloadModel()}

@@ -143,6 +143,8 @@ export const api = {
   workspace: () => json<{ root: string; entries: TreeNode[] }>("/api/workspace"),
   downloadModel: (id: string) =>
     json<{ started: boolean }>(`/api/models/${id}/download`, { method: "POST" }),
+  cancelModel: (id: string) =>
+    json<{ ok: boolean }>(`/api/models/${id}/cancel`, { method: "POST" }),
   loadModel: (id: string) =>
     json<{ started: boolean }>(`/api/models/${id}/load`, { method: "POST" }),
   unloadModel: () => json<{ ok: boolean }>("/api/models/unload", { method: "POST" }),

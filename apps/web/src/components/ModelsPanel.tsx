@@ -17,6 +17,7 @@ export function ModelsPanel({
   analyzing,
   onAnalyze,
   onDownload,
+  onCancel,
   onLoad,
   onUnload,
   onDelete,
@@ -36,6 +37,7 @@ export function ModelsPanel({
   analyzing: boolean;
   onAnalyze: () => void;
   onDownload: (id: string) => void;
+  onCancel: (id: string) => void;
   onLoad: (id: string) => void;
   onUnload: () => void;
   onDelete: (id: string) => void;
@@ -170,6 +172,10 @@ export function ModelsPanel({
           {models.map((m) => {
             const loaded = runtime?.state === "ready" && runtime.modelId === m.id;
             const progress = m.progress ?? 0;
+            const pct =
+              progress > 0 && progress < 0.1
+                ? (progress * 100).toFixed(1)
+                : String(Math.round(progress * 100));
             const fit = hardware?.fits.find((f) => f.id === m.id);
             return (
               <div key={m.id} className="model-card">
@@ -218,6 +224,14 @@ export function ModelsPanel({
                     <div className="error-text small">el archivo ya no está en disco</div>
                   )}
                   {m.error && <div className="error-text small">{m.error}</div>}
+                  {m.downloading && (
+                    <div className="muted small">
+                      descargando… {pct}%
+                      {m.sizeBytes
+                        ? ` de ${(m.sizeBytes / 1e9).toFixed(1)} GB`
+                        : ""}
+                    </div>
+                  )}
                   {!m.downloaded && progress > 0 && progress < 1 && (
                     <div className="progress">
                       <div style={{ width: `${Math.round(progress * 100)}%` }} />
@@ -229,6 +243,10 @@ export function ModelsPanel({
                     <span className="pill ok">cargado</span>
                   ) : m.missing ? (
                     <span className="pill">no encontrado</span>
+                  ) : m.downloading ? (
+                    <button className="btn small ghost" onClick={() => onCancel(m.id)}>
+                      Cancelar
+                    </button>
                   ) : m.downloaded ? (
                     <button className="btn small" onClick={() => onLoad(m.id)}>
                       Cargar
@@ -238,7 +256,7 @@ export function ModelsPanel({
                       Descargar
                     </button>
                   )}
-                  {(m.downloaded || m.missing || m.error) && (
+                  {!m.downloading && (m.downloaded || m.missing || m.error) && (
                     <button
                       className="icon-btn"
                       title={m.filePath ? "Quitar de la lista (no borra el archivo)" : "Eliminar"}
