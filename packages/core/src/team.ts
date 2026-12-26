@@ -2,6 +2,8 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { homeDir } from "./config.js";
+import { defaultBranch, initProjectRepo } from "./worktree.js";
 
 export type ProjectRole = "owner" | "admin" | "member";
 
@@ -24,6 +26,12 @@ export interface Project {
   id: string;
   name: string;
   ownerId: string;
+  /** Directorio real del proyecto (repositorio git propio). */
+  workspacePath: string;
+  /** Rama base del proyecto (por defecto `main`). */
+  defaultBranch: string;
+  /** Rama donde se integran las tareas del sprint (F2.5). */
+  sprintBranch: string;
   created: string;
 }
 
@@ -106,6 +114,8 @@ export class TeamStore {
         name      TEXT NOT NULL,
         owner_id  TEXT NOT NULL REFERENCES users(id),
         workspace_path TEXT,
+        default_branch TEXT NOT NULL DEFAULT 'main',
+        sprint_branch  TEXT NOT NULL DEFAULT 'sprint',
         created   TEXT NOT NULL
       );
 
@@ -141,6 +151,44 @@ export class TeamStore {
     }
     if (!columns.some((c) => c.name === "server_role")) {
       this.db.exec("ALTER TABLE users ADD COLUMN server_role TEXT NOT NULL DEFAULT 'member'");
+    }
+    const projectColumns = new Set(
+      (
+        this.db.prepare("PRAGMA table_info(projects)").all() as unknown as Array<{
+          name: string;
+        }>
+      ).map((c) => c.name),
+    );
+    if (!projectColumns.has("workspace_path")) {
+      this.db.exec("ALTER TABLE projects ADD COLUMN workspace_path TEXT");
+    }
+    if (!projectColumns.has("default_branch")) {
+      this.db.exec(
+        "ALTER TABLE projects ADD COLUMN default_branch TEXT NOT NULL DEFAULT 'main'",
+      );
+    }
+    if (!projectColumns.has("sprint_branch")) {
+      this.db.exec(
+        "ALTER TABLE projects ADD COLUMN sprint_branch TEXT NOT NULL DEFAULT 'sprint'",
+      );
+    }
+
+    // Migración: proyectos anteriores a F2.1 sin repositorio propio. Se les
+    // asigna `%APPDATA%/fragua/projects/<id>` y se inicializa el repo git.
+    const legacyProjects = this.db
+      .prepare("SELECT id FROM projects WHERE workspace_path IS NULL OR workspace_path = ''")
+      .all() as unknown as Array<{ id: string }>;
+    for (const row of legacyProjects) {
+      const workspacePath = path.join(homeDir(), "projects", row.id);
+      try {
+        initProjectRepo(workspacePath);
+      } catch {
+        // Si git no está disponible, la ruta queda asignada y las tareas
+        // avisarán al intentar crear el worktree.
+      }
+      this.db
+        .prepare("UPDATE projects SET workspace_path = ? WHERE id = ?")
+        .run(workspacePath, row.id);
     }
 
     // Migración: en instalaciones anteriores el primer usuario pasa a owner.
@@ -242,18 +290,40 @@ export class TeamStore {
 
   // --- Proyectos -----------------------------------------------------------
 
-  createProject(name: string, ownerId: string): Project {
+  createProject(name: string, ownerId: string, workspacePath?: string): Project {
+    const id = newId("prj");
+    const resolvedWorkspace = path.resolve(
+      workspacePath?.trim() || path.join(homeDir(), "projects", id),
+    );
+    if (!initProjectRepo(resolvedWorkspace)) {
+      throw new Error(
+        `No se pudo inicializar el repositorio git del proyecto en ${resolvedWorkspace} (¿está instalado git?)`,
+      );
+    }
     const project: Project = {
-      id: newId("prj"),
+      id,
       name: name.trim(),
       ownerId,
+      workspacePath: resolvedWorkspace,
+      defaultBranch: defaultBranch(resolvedWorkspace),
+      sprintBranch: "sprint",
       created: new Date().toISOString(),
     };
     this.db.exec("BEGIN");
     try {
       this.db
-        .prepare("INSERT INTO projects (id, name, owner_id, created) VALUES (?, ?, ?, ?)")
-        .run(project.id, project.name, project.ownerId, project.created);
+        .prepare(
+          "INSERT INTO projects (id, name, owner_id, workspace_path, default_branch, sprint_branch, created) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          project.id,
+          project.name,
+          project.ownerId,
+          project.workspacePath,
+          project.defaultBranch,
+          project.sprintBranch,
+          project.created,
+        );
       this.db
         .prepare(
           "INSERT INTO members (project_id, user_id, role, created) VALUES (?, ?, ?, ?)",
@@ -270,7 +340,9 @@ export class TeamStore {
   listProjectsForUser(userId: string): ProjectWithRole[] {
     return this.db
       .prepare(
-        `SELECT p.id, p.name, p.owner_id AS ownerId, p.created, m.role
+        `SELECT p.id, p.name, p.owner_id AS ownerId, p.workspace_path AS workspacePath,
+                p.default_branch AS defaultBranch, p.sprint_branch AS sprintBranch,
+                p.created, m.role
            FROM projects p
            JOIN members m ON m.project_id = p.id
           WHERE m.user_id = ?
@@ -281,7 +353,12 @@ export class TeamStore {
 
   getProject(id: string): Project | undefined {
     return this.db
-      .prepare("SELECT id, name, owner_id AS ownerId, created FROM projects WHERE id = ?")
+      .prepare(
+        `SELECT id, name, owner_id AS ownerId, workspace_path AS workspacePath,
+                default_branch AS defaultBranch, sprint_branch AS sprintBranch,
+                created
+           FROM projects WHERE id = ?`,
+      )
       .get(id) as Project | undefined;
   }
 

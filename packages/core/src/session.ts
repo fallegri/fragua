@@ -4,6 +4,8 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { ChatMessage, Mode } from "./types.js";
 
+export type SessionStatus = "open" | "running" | "review" | "merged" | "discarded";
+
 export interface Session {
   id: string;
   title: string;
@@ -11,9 +13,30 @@ export interface Session {
   mode: Mode;
   /** Usuario dueño de la sesión. `null` = creada en modo local sin cuentas. */
   ownerId: string | null;
+  /** Proyecto al que pertenece la tarea (F2.1). `null` si es una sesión suelta. */
+  projectId: string | null;
+  /** Worktree git propio de la tarea, si pertenece a un proyecto. */
+  worktreePath: string | null;
+  branch: string | null;
+  baseBranch: string | null;
+  /** Quién ejecuta: usuario humano o agente. */
+  actorId: string | null;
+  actorKind: "human" | "agent";
+  /** Alcance serializado (`writeSet`/`readSet`/`denySet`/tools). F2.2 lo aplica. */
+  scopeJson: string | null;
+  status: SessionStatus;
   created: string;
   updated: string;
 }
+
+export function newSessionId(): string {
+  return `ses_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+}
+
+const COLUMNS = `id, title, model, mode, owner_id AS ownerId, project_id AS projectId,
+  worktree_path AS worktreePath, branch, base_branch AS baseBranch,
+  actor_id AS actorId, actor_kind AS actorKind, scope_json AS scopeJson,
+  status, created, updated`;
 
 export class SessionStore {
   private db: DatabaseSync;
@@ -27,6 +50,15 @@ export class SessionStore {
         title TEXT NOT NULL,
         model TEXT NOT NULL,
         mode TEXT NOT NULL,
+        owner_id TEXT,
+        project_id TEXT,
+        worktree_path TEXT,
+        branch TEXT,
+        base_branch TEXT,
+        actor_id TEXT,
+        actor_kind TEXT DEFAULT 'human',
+        scope_json TEXT,
+        status TEXT NOT NULL DEFAULT 'open',
         created TEXT NOT NULL,
         updated TEXT NOT NULL
       );
@@ -40,37 +72,77 @@ export class SessionStore {
       CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, seq);
     `);
 
-    // Migración: las sesiones anteriores a las cuentas no tienen dueño.
-    const columns = this.db.prepare("PRAGMA table_info(sessions)").all() as {
-      name: string;
-    }[];
-    if (!columns.some((column) => column.name === "owner_id")) {
-      this.db.exec("ALTER TABLE sessions ADD COLUMN owner_id TEXT");
+    // Migración: columnas añadidas en F2.1 (y dueño de F1).
+    const columns = new Set(
+      (
+        this.db.prepare("PRAGMA table_info(sessions)").all() as {
+          name: string;
+        }[]
+      ).map((column) => column.name),
+    );
+    const added: [string, string][] = [
+      ["owner_id", "TEXT"],
+      ["project_id", "TEXT"],
+      ["worktree_path", "TEXT"],
+      ["branch", "TEXT"],
+      ["base_branch", "TEXT"],
+      ["actor_id", "TEXT"],
+      ["actor_kind", "TEXT DEFAULT 'human'"],
+      ["scope_json", "TEXT"],
+      ["status", "TEXT NOT NULL DEFAULT 'open'"],
+    ];
+    for (const [name, definition] of added) {
+      if (!columns.has(name)) {
+        this.db.exec(`ALTER TABLE sessions ADD COLUMN ${name} ${definition}`);
+      }
     }
     this.db.exec(
       "CREATE INDEX IF NOT EXISTS idx_sessions_owner ON sessions(owner_id, updated)",
     );
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id, updated)",
+    );
   }
 
   create(input: {
+    id?: string;
     model: string;
     mode: Mode;
     title?: string;
     ownerId?: string | null;
+    projectId?: string | null;
+    worktreePath?: string | null;
+    branch?: string | null;
+    baseBranch?: string | null;
+    actorId?: string | null;
+    actorKind?: "human" | "agent";
+    scopeJson?: string | null;
+    status?: SessionStatus;
   }): Session {
     const now = new Date().toISOString();
     const session: Session = {
-      id: `ses_${randomUUID().replace(/-/g, "").slice(0, 16)}`,
+      id: input.id ?? newSessionId(),
       title: input.title?.trim() || "Nueva sesión",
       model: input.model,
       mode: input.mode,
       ownerId: input.ownerId ?? null,
+      projectId: input.projectId ?? null,
+      worktreePath: input.worktreePath ?? null,
+      branch: input.branch ?? null,
+      baseBranch: input.baseBranch ?? null,
+      actorId: input.actorId ?? null,
+      actorKind: input.actorKind ?? "human",
+      scopeJson: input.scopeJson ?? null,
+      status: input.status ?? "open",
       created: now,
       updated: now,
     };
     this.db
       .prepare(
-        "INSERT INTO sessions (id, title, model, mode, owner_id, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        `INSERT INTO sessions (
+          id, title, model, mode, owner_id, project_id, worktree_path, branch,
+          base_branch, actor_id, actor_kind, scope_json, status, created, updated
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         session.id,
@@ -78,35 +150,59 @@ export class SessionStore {
         session.model,
         session.mode,
         session.ownerId,
+        session.projectId,
+        session.worktreePath,
+        session.branch,
+        session.baseBranch,
+        session.actorId,
+        session.actorKind,
+        session.scopeJson,
+        session.status,
         now,
         now,
       );
     return session;
   }
 
-  /** Sesiones del usuario. Con `ownerId = null` devuelve las de modo local. */
-  list(ownerId: string | null = null): Session[] {
-    const rows =
-      ownerId === null
-        ? this.db
-            .prepare(
-              "SELECT id, title, model, mode, owner_id AS ownerId, created, updated FROM sessions WHERE owner_id IS NULL ORDER BY updated DESC",
-            )
-            .all()
-        : this.db
-            .prepare(
-              "SELECT id, title, model, mode, owner_id AS ownerId, created, updated FROM sessions WHERE owner_id = ? ORDER BY updated DESC",
-            )
-            .all(ownerId);
-    return rows as unknown as Session[];
+  /**
+   * Sesiones del usuario. Con `ownerId = null` devuelve las de modo local.
+   * Si se pasan `projectIds`, incluye también las tareas de esos proyectos.
+   */
+  list(ownerId: string | null = null, projectIds: string[] = []): Session[] {
+    if (ownerId === null) {
+      return this.db
+        .prepare(
+          `SELECT ${COLUMNS} FROM sessions WHERE owner_id IS NULL ORDER BY updated DESC`,
+        )
+        .all() as unknown as Session[];
+    }
+    if (projectIds.length) {
+      const placeholders = projectIds.map(() => "?").join(", ");
+      return this.db
+        .prepare(
+          `SELECT ${COLUMNS} FROM sessions
+            WHERE owner_id = ? OR project_id IN (${placeholders})
+            ORDER BY updated DESC`,
+        )
+        .all(ownerId, ...projectIds) as unknown as Session[];
+    }
+    return this.db
+      .prepare(`SELECT ${COLUMNS} FROM sessions WHERE owner_id = ? ORDER BY updated DESC`)
+      .all(ownerId) as unknown as Session[];
+  }
+
+  listByProject(projectId: string): Session[] {
+    return this.db
+      .prepare(
+        `SELECT ${COLUMNS} FROM sessions WHERE project_id = ? ORDER BY updated DESC`,
+      )
+      .all(projectId) as unknown as Session[];
   }
 
   get(id: string): Session | undefined {
     return this.db
-      .prepare(
-        "SELECT id, title, model, mode, owner_id AS ownerId, created, updated FROM sessions WHERE id = ?",
-      )
-      .get(id) as Session | undefined;
+      .prepare(`SELECT ${COLUMNS} FROM sessions WHERE id = ?`)
+      .get(id) as unknown as Session | undefined;
   }
 
   /**
@@ -121,13 +217,18 @@ export class SessionStore {
     return Number(result.changes);
   }
 
-  update(id: string, patch: Partial<Pick<Session, "title" | "model" | "mode">>): void {
+  update(
+    id: string,
+    patch: Partial<Pick<Session, "title" | "model" | "mode" | "status">>,
+  ): void {
     const current = this.get(id);
     if (!current) throw new Error(`Sesión no encontrada: ${id}`);
     const next = { ...current, ...patch, updated: new Date().toISOString() };
     this.db
-      .prepare("UPDATE sessions SET title = ?, model = ?, mode = ?, updated = ? WHERE id = ?")
-      .run(next.title, next.model, next.mode, next.updated, id);
+      .prepare(
+        "UPDATE sessions SET title = ?, model = ?, mode = ?, status = ?, updated = ? WHERE id = ?",
+      )
+      .run(next.title, next.model, next.mode, next.status, next.updated, id);
   }
 
   append(sessionId: string, message: ChatMessage): number {

@@ -189,13 +189,24 @@ export default function App() {
     setModel(session.model);
     setItems(toItems(messages));
     setAttachments([]);
-  }, []);
+    if (session.projectId) {
+      setProject((prev) =>
+        prev?.id === session.projectId
+          ? prev
+          : (projects.find((p) => p.id === session.projectId) ?? prev),
+      );
+    }
+  }, [projects]);
 
   /** Crea la sesión actual si aún no existe (al enviar o al adjuntar). */
   const ensureSession = useCallback(async (): Promise<Session | null> => {
     if (current) return current;
     try {
-      const res = await api.createSession(model || info?.defaultModel || "", mode);
+      const res = await api.createSession(
+        model || info?.defaultModel || "",
+        mode,
+        project?.id,
+      );
       setCurrent(res.session);
       setSessions((prev) => [res.session, ...prev]);
       setItems([]);
@@ -204,16 +215,20 @@ export default function App() {
       setError((err as Error).message);
       return null;
     }
-  }, [current, model, mode, info]);
+  }, [current, model, mode, info, project?.id]);
 
   const newSession = useCallback(async () => {
-    const { session } = await api.createSession(model || info?.defaultModel || "", mode);
+    const { session } = await api.createSession(
+      model || info?.defaultModel || "",
+      mode,
+      project?.id,
+    );
     setSessions((prev) => [session, ...prev]);
     setCurrent(session);
     setItems([]);
     setAttachments([]);
     setError(null);
-  }, [model, mode, info]);
+  }, [model, mode, info, project?.id]);
 
   const send = useCallback(async () => {
     const text = input.trim();
@@ -545,6 +560,11 @@ export default function App() {
         <header className="topbar">
           <div className="title">
             {current ? current.title : "Nueva sesión"}
+            {current?.branch && (
+              <span className="pill small" title={current.worktreePath ?? ""}>
+                {current.branch}
+              </span>
+            )}
             {runtime?.state === "ready" && (
               <span className="pill ok small">local: {runtime.modelId}</span>
             )}

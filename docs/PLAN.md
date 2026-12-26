@@ -74,9 +74,9 @@ GTX 1070 8 GB (Pascal, sin FlashAttention) + 32 GB RAM.
 
 - **F1 ✅** servidor LAN (`0.0.0.0`), auth (scrypt + cookie HMAC revocable),
   proyectos y miembros con roles. Ver [TEAM-LAN-F1.md](./TEAM-LAN-F1.md).
-- **F2 ⏳** trabajo paralelo por roles. F2.0 seguridad ✅ (roles de servidor,
-  invitaciones, CORS, rate limit, config sin secretos); F2.1–F2.5 pendientes
-  (proyecto/tareas, worktrees, claims, merge queue y agentes). Plan en
+- **F2 ⏳** trabajo paralelo por roles. F2.0 seguridad ✅ y F2.1 proyecto/tarea
+  (repo y worktree por tarea, membresía, UI de proyecto) ✅; F2.2–F2.5
+  pendientes (claims, merge queue y agentes). Plan en
   [TEAM-LAN-F2.md](./TEAM-LAN-F2.md).
 - **F3 ✅** «Mi IA» por usuario, visión y PDF. Ver
   [TEAM-LAN-F3.md](./TEAM-LAN-F3.md).

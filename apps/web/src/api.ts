@@ -97,11 +97,21 @@ export const api = {
       "/api/models",
     ),
   sessions: () => json<{ sessions: Session[] }>("/api/sessions"),
-  createSession: (model: string, mode: Mode) =>
+  createSession: (model: string, mode: Mode, projectId?: string | null) =>
     json<{ session: Session }>("/api/sessions", {
       method: "POST",
-      body: JSON.stringify({ model, mode }),
+      body: JSON.stringify({ model, mode, ...(projectId ? { projectId } : {}) }),
     }),
+  createTask: (
+    projectId: string,
+    input: { title?: string; model?: string; mode?: Mode; scope?: Record<string, unknown> },
+  ) =>
+    json<{ task: Session; session: Session }>(`/api/projects/${projectId}/tasks`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  tasks: (projectId: string) =>
+    json<{ tasks: Session[] }>(`/api/projects/${projectId}/tasks`),
   getSession: (id: string) =>
     json<{ session: Session; messages: ChatMessage[] }>(`/api/sessions/${id}`),
   patchSession: (id: string, patch: Partial<Pick<Session, "title" | "model" | "mode">>) =>
@@ -152,7 +162,15 @@ export const api = {
       `/api/me/providers/${id}/test`,
       { method: "POST" },
     ),
-  workspace: () => json<{ root: string; entries: TreeNode[] }>("/api/workspace"),
+  workspace: (projectOrSession?: { projectId?: string; sessionId?: string }) => {
+    const params = new URLSearchParams();
+    if (projectOrSession?.projectId) params.set("projectId", projectOrSession.projectId);
+    if (projectOrSession?.sessionId) params.set("sessionId", projectOrSession.sessionId);
+    const query = params.toString();
+    return json<{ root: string; entries: TreeNode[] }>(
+      `/api/workspace${query ? `?${query}` : ""}`,
+    );
+  },
   downloadModel: (id: string) =>
     json<{ started: boolean }>(`/api/models/${id}/download`, { method: "POST" }),
   cancelModel: (id: string) =>

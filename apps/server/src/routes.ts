@@ -7,7 +7,10 @@ import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { streamSSE } from "hono/streaming";
 import {
   buildSystemPrompt,
+  createTaskWorktree,
   homeDir,
+  newSessionId,
+  removeTaskWorktree,
   runAgent,
   hashPassword,
   verifyPassword,
@@ -17,8 +20,10 @@ import {
   SESSION_TTL_MS,
   imageMime,
   type Mode,
+  type Project,
   type ProjectRole,
   type ServerRole,
+  type Session,
   type Invite,
   type TeamUser,
   type ToolCall,
@@ -136,16 +141,144 @@ export function createApp(state: AppState) {
   }
 
   /**
-   * Sesión visible para quien hace la petición. Devuelve `undefined` también
-   * cuando existe pero es de otro usuario: no revelamos que existe.
+   * Sesión propia del usuario para operar (chat, adjuntos, borrar, runs).
+   * Devuelve `undefined` también cuando existe pero es de otro usuario: no
+   * revelamos que existe. En modo local (sin cuentas) solo las sesiones sin dueño.
    */
   function ownedSession(c: Context<Env>, id: string) {
     const session = state.sessions.get(id);
     if (!session) return undefined;
     const user = c.get("user");
     if (user) return session.ownerId === user.id ? session : undefined;
-    // Modo local (sin cuentas): solo las sesiones sin dueño.
     return session.ownerId === null ? session : undefined;
+  }
+
+  /** Sesión visible: propia, o tarea de un proyecto del que el usuario es miembro. */
+  function accessibleSession(c: Context<Env>, id: string) {
+    const session = state.sessions.get(id);
+    if (!session) return undefined;
+    const user = c.get("user");
+    if (!user) return session.ownerId === null ? session : undefined;
+    if (session.ownerId === user.id) return session;
+    if (session.projectId && state.team.getMembership(session.projectId, user.id)) {
+      return session;
+    }
+    return undefined;
+  }
+
+  /** Directorio real donde trabaja una sesión: su worktree, su proyecto o el global. */
+  function sessionWorkspace(session: Session): string {
+    if (session.worktreePath) return session.worktreePath;
+    if (session.projectId) {
+      const project = state.team.getProject(session.projectId);
+      if (project) return project.workspacePath;
+    }
+    return state.config.workspace;
+  }
+
+  /** Normaliza el alcance de una tarea a las claves conocidas de `Scope`. */
+  function sanitizeScope(scope: unknown): string | null {
+    if (!scope || typeof scope !== "object" || Array.isArray(scope)) return null;
+    const raw = scope as Record<string, unknown>;
+    const list = (value: unknown) =>
+      Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
+    return JSON.stringify({
+      write: list(raw.write),
+      read: list(raw.read),
+      deny: list(raw.deny),
+      tools: list(raw.tools),
+      hotspots: list(raw.hotspots),
+    });
+  }
+
+  /**
+   * Crea una sesión/tarea. Si pertenece a un proyecto, abre su propio worktree
+   * y rama `fragua/<usuario>/<tarea>`; si el worktree falla no deja la sesión.
+   */
+  function createTaskSession(input: {
+    user: TeamUser;
+    project: Project | null;
+    title?: string;
+    model?: string;
+    mode?: Mode;
+    scopeJson?: string | null;
+  }): Session {
+    const { user, project } = input;
+    const sessionId = newSessionId();
+    let worktreePath: string | null = null;
+    let branch: string | null = null;
+    let baseBranch: string | null = null;
+    if (project) {
+      const slug =
+        user.email
+          .split("@")[0]
+          .toLowerCase()
+          .replace(/[^a-z0-9._-]+/g, "-")
+          .replace(/^-+|-+$/g, "")
+          .slice(0, 24) || "user";
+      branch = `fragua/${slug}/${sessionId}`;
+      baseBranch = project.defaultBranch || "main";
+      worktreePath = path.join(
+        project.workspacePath,
+        ".fragua",
+        "worktrees",
+        project.id,
+        sessionId,
+      );
+      createTaskWorktree({
+        projectWorkspace: project.workspacePath,
+        worktreePath,
+        branch,
+        baseBranch,
+      });
+    }
+    try {
+      return state.sessions.create({
+        id: sessionId,
+        title: input.title,
+        model: input.model || state.config.defaultModel,
+        mode: input.mode === "plan" ? "plan" : "build",
+        ownerId: user.id,
+        projectId: project?.id ?? null,
+        worktreePath,
+        branch,
+        baseBranch,
+        actorId: user.id,
+        actorKind: "human",
+        scopeJson: input.scopeJson ?? null,
+        status: "open",
+      });
+    } catch (err) {
+      if (project && worktreePath) {
+        removeTaskWorktree({
+          projectWorkspace: project.workspacePath,
+          worktreePath,
+          branch,
+        });
+      }
+      throw err;
+    }
+  }
+
+  /** Limpia el worktree (si es tarea de proyecto) y los adjuntos de una sesión. */
+  function cleanupSessionArtifacts(session: Session): void {
+    const workspace = sessionWorkspace(session);
+    void fsp
+      .rm(path.join(workspace, ".fragua", "uploads", session.id), {
+        recursive: true,
+        force: true,
+      })
+      .catch(() => undefined);
+    if (session.worktreePath && session.projectId) {
+      const project = state.team.getProject(session.projectId);
+      if (project) {
+        removeTaskWorktree({
+          projectWorkspace: project.workspacePath,
+          worktreePath: session.worktreePath,
+          branch: session.branch,
+        });
+      }
+    }
   }
 
   /**
@@ -475,11 +608,28 @@ export function createApp(state: AppState) {
   app.post("/api/projects", async (c) => {
     const user = c.get("user");
     if (!user) return c.json({ error: "necesitas una cuenta para crear proyectos" }, 401);
-    const body = (await c.req.json().catch(() => ({}))) as { name?: string };
+    const body = (await c.req.json().catch(() => ({}))) as {
+      name?: string;
+      workspace?: string;
+    };
     const name = (body.name ?? "").trim();
     if (!name) return c.json({ error: "falta el nombre del proyecto" }, 400);
-    const project = state.team.createProject(name, user.id);
-    return c.json({ project }, 201);
+    let workspacePath: string | undefined;
+    if (body.workspace !== undefined) {
+      if (typeof body.workspace !== "string" || !body.workspace.trim()) {
+        return c.json({ error: "workspace debe ser una ruta no vacía" }, 400);
+      }
+      if (user.serverRole !== "owner") {
+        return c.json({ error: "solo el owner puede elegir la ruta del proyecto" }, 403);
+      }
+      workspacePath = body.workspace.trim();
+    }
+    try {
+      const project = state.team.createProject(name, user.id, workspacePath);
+      return c.json({ project }, 201);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 500);
+    }
   });
 
   app.get("/api/projects/:id", (c) => {
@@ -535,6 +685,48 @@ export function createApp(state: AppState) {
     }
     state.team.removeMember(projectId, targetId);
     return c.json({ members: state.team.listMembers(projectId) });
+  });
+
+  // --- Tareas del proyecto (sesiones con worktree propio) ------------------
+
+  app.get("/api/projects/:id/tasks", (c) => {
+    const project = state.team.getProject(c.req.param("id"));
+    if (!project) return c.json({ error: "proyecto no encontrado" }, 404);
+    const user = c.get("user");
+    if (!user) return c.json({ error: "no autenticado" }, 401);
+    if (!state.team.getMembership(project.id, user.id)) {
+      return c.json({ error: "sin acceso al proyecto" }, 403);
+    }
+    return c.json({ tasks: state.sessions.listByProject(project.id) });
+  });
+
+  app.post("/api/projects/:id/tasks", async (c) => {
+    const user = c.get("user");
+    if (!user) return c.json({ error: "no autenticado" }, 401);
+    const project = state.team.getProject(c.req.param("id"));
+    if (!project) return c.json({ error: "proyecto no encontrado" }, 404);
+    if (!state.team.getMembership(project.id, user.id)) {
+      return c.json({ error: "sin acceso al proyecto" }, 403);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      title?: string;
+      model?: string;
+      mode?: Mode;
+      scope?: unknown;
+    };
+    try {
+      const task = createTaskSession({
+        user,
+        project,
+        title: typeof body.title === "string" ? body.title : undefined,
+        model: typeof body.model === "string" ? body.model : undefined,
+        mode: body.mode,
+        scopeJson: sanitizeScope(body.scope),
+      });
+      return c.json({ task, session: task }, 201);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 500);
+    }
   });
 
   app.get("/api/info", (c) =>
@@ -714,7 +906,10 @@ export function createApp(state: AppState) {
 
   app.get("/api/sessions", (c) => {
     const user = c.get("user");
-    return c.json({ sessions: state.sessions.list(user?.id ?? null) });
+    const projectIds = user
+      ? state.team.listProjectsForUser(user.id).map((p) => p.id)
+      : [];
+    return c.json({ sessions: state.sessions.list(user?.id ?? null, projectIds) });
   });
 
   app.post("/api/sessions", async (c) => {
@@ -723,18 +918,46 @@ export function createApp(state: AppState) {
       model?: string;
       mode?: Mode;
       title?: string;
+      projectId?: string | null;
     };
+    let project: Project | null = null;
+    if (body.projectId) {
+      if (!user) {
+        return c.json({ error: "necesitas una cuenta para tareas de proyecto" }, 401);
+      }
+      project = state.team.getProject(body.projectId) ?? null;
+      if (!project) return c.json({ error: "proyecto no encontrado" }, 404);
+      if (!state.team.getMembership(project.id, user.id)) {
+        return c.json({ error: "sin acceso al proyecto" }, 403);
+      }
+    }
+    if (project && user) {
+      try {
+        const session = createTaskSession({
+          user,
+          project,
+          title: body.title,
+          model: body.model,
+          mode: body.mode,
+        });
+        return c.json({ session }, 201);
+      } catch (err) {
+        return c.json({ error: (err as Error).message }, 500);
+      }
+    }
     const session = state.sessions.create({
       model: body.model || state.config.defaultModel,
       mode: body.mode === "plan" ? "plan" : "build",
       title: body.title,
       ownerId: user?.id ?? null,
+      actorId: user?.id ?? null,
+      actorKind: "human",
     });
     return c.json({ session }, 201);
   });
 
   app.get("/api/sessions/:id", (c) => {
-    const session = ownedSession(c, c.req.param("id"));
+    const session = accessibleSession(c, c.req.param("id"));
     if (!session) return c.json({ error: "no encontrada" }, 404);
     return c.json({ session, messages: state.sessions.messages(session.id) });
   });
@@ -748,21 +971,20 @@ export function createApp(state: AppState) {
       model: string;
       mode: Mode;
     }>;
-    state.sessions.update(id, body);
+    const patch: Partial<Pick<Session, "title" | "model" | "mode">> = {};
+    if (typeof body.title === "string") patch.title = body.title;
+    if (typeof body.model === "string" && body.model.trim()) patch.model = body.model;
+    if (body.mode === "plan" || body.mode === "build") patch.mode = body.mode;
+    state.sessions.update(id, patch);
     return c.json({ session: state.sessions.get(id) });
   });
 
   app.delete("/api/sessions/:id", (c) => {
     const id = c.req.param("id");
-    if (!ownedSession(c, id)) return c.json({ error: "no encontrada" }, 404);
+    const session = ownedSession(c, id);
+    if (!session) return c.json({ error: "no encontrada" }, 404);
     state.sessions.delete(id);
-    // Los adjuntos viven en el workspace: se limpian con la sesión.
-    void fsp
-      .rm(path.join(state.config.workspace, ".fragua", "uploads", id), {
-        recursive: true,
-        force: true,
-      })
-      .catch(() => undefined);
+    cleanupSessionArtifacts(session);
     return c.json({ ok: true });
   });
 
@@ -776,6 +998,7 @@ export function createApp(state: AppState) {
   app.post("/api/sessions/:id/attachments", async (c) => {
     const session = ownedSession(c, c.req.param("id"));
     if (!session) return c.json({ error: "no encontrada" }, 404);
+    const workspace = sessionWorkspace(session);
 
     let form: FormData;
     try {
@@ -791,7 +1014,7 @@ export function createApp(state: AppState) {
       return c.json({ error: `máximo ${MAX_ATTACHMENTS} archivos por mensaje` }, 400);
     }
 
-    const dir = path.join(state.config.workspace, ".fragua", "uploads", session.id);
+    const dir = path.join(workspace, ".fragua", "uploads", session.id);
     await fsp.mkdir(dir, { recursive: true });
 
     const saved: ChatAttachment[] = [];
@@ -808,7 +1031,7 @@ export function createApp(state: AppState) {
           filename,
           displayName: file.name || filename,
           data,
-          workspace: state.config.workspace,
+          workspace,
           sessionId: session.id,
         }),
       );
@@ -886,14 +1109,15 @@ export function createApp(state: AppState) {
   async function collectAttachments(
     sessionId: string,
     requested: { name?: string; path?: string }[] | undefined,
+    workspace: string,
   ): Promise<ChatAttachment[]> {
     if (!requested?.length) return [];
-    const uploadDir = path.join(state.config.workspace, ".fragua", "uploads", sessionId);
+    const uploadDir = path.join(workspace, ".fragua", "uploads", sessionId);
     const out: ChatAttachment[] = [];
 
     for (const item of requested.slice(0, MAX_ATTACHMENTS)) {
       if (typeof item?.path !== "string") continue;
-      const full = path.resolve(state.config.workspace, item.path);
+      const full = path.resolve(workspace, item.path);
       // Solo archivos subidos para ESTA sesión: evita leer rutas arbitrarias.
       const relToUploads = path.relative(uploadDir, full);
       if (!relToUploads || relToUploads.startsWith("..") || path.isAbsolute(relToUploads)) {
@@ -909,12 +1133,12 @@ export function createApp(state: AppState) {
 
       const base: ChatAttachment = {
         name: typeof item.name === "string" && item.name ? item.name : path.basename(full),
-        path: path.relative(state.config.workspace, full).split(path.sep).join("/"),
+        path: path.relative(workspace, full).split(path.sep).join("/"),
         size: info.size,
       };
       const meta = await readAttachmentMeta(uploadDir, path.basename(full));
       if (meta) {
-        const images = safeUploadPaths(meta.images, uploadDir, state.config.workspace);
+        const images = safeUploadPaths(meta.images, uploadDir, workspace);
         out.push({
           ...base,
           kind: meta.kind === "pdf" ? "pdf" : meta.kind === "image" ? "image" : "text",
@@ -960,6 +1184,7 @@ export function createApp(state: AppState) {
     if ([...state.runs.values()].some((r) => r.sessionId === session.id)) {
       return c.json({ error: "ya hay una ejecución en curso" }, 409);
     }
+    const workspace = sessionWorkspace(session);
 
     const body = (await c.req.json().catch(() => ({}))) as {
       text?: string;
@@ -968,7 +1193,7 @@ export function createApp(state: AppState) {
       attachments?: { name?: string; path?: string }[];
     };
     const text = (body.text ?? "").trim();
-    const attachments = await collectAttachments(session.id, body.attachments);
+    const attachments = await collectAttachments(session.id, body.attachments, workspace);
     if (!text && !attachments.length) return c.json({ error: "mensaje vacío" }, 400);
 
     const model = body.model || session.model;
@@ -1036,7 +1261,7 @@ export function createApp(state: AppState) {
           provider: resolved.provider,
           model: resolved.model,
           system: buildSystemPrompt({
-            workspace: state.config.workspace,
+            workspace,
             mode,
             extra: state.config.systemExtra,
           }),
@@ -1044,7 +1269,7 @@ export function createApp(state: AppState) {
           tools: state.tools,
           vision,
           ctx: {
-            workspace: state.config.workspace,
+            workspace,
             mode,
             autoApprove: state.config.autoApprove,
             signal: run.ac.signal,
@@ -1101,7 +1326,29 @@ export function createApp(state: AppState) {
   });
 
   app.get("/api/workspace", async (c) => {
-    const root = state.config.workspace;
+    const user = c.get("user");
+    const sessionId = c.req.query("sessionId");
+    const projectId = c.req.query("projectId");
+    let root = state.config.workspace;
+    if (sessionId) {
+      const session = accessibleSession(c, sessionId);
+      if (!session) return c.json({ error: "sesión no encontrada" }, 404);
+      root = sessionWorkspace(session);
+    } else if (projectId) {
+      const project = state.team.getProject(projectId);
+      if (!project) return c.json({ error: "proyecto no encontrado" }, 404);
+      if (user) {
+        if (!state.team.getMembership(projectId, user.id)) {
+          return c.json({ error: "sin acceso al proyecto" }, 404);
+        }
+      } else if (state.team.hasUsers()) {
+        return c.json({ error: "no autenticado" }, 401);
+      }
+      root = project.workspacePath;
+    } else if (state.team.hasUsers() && (!user || user.serverRole === "member")) {
+      // Un miembro no puede espiar el workspace global: debe indicar proyecto o tarea.
+      return c.json({ error: "indica projectId o sessionId" }, 403);
+    }
     const entries = await tree(root, root, 0);
     return c.json({ root, entries });
   });

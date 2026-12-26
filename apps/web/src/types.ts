@@ -5,6 +5,14 @@ export interface Session {
   title: string;
   model: string;
   mode: Mode;
+  projectId?: string | null;
+  worktreePath?: string | null;
+  branch?: string | null;
+  baseBranch?: string | null;
+  actorId?: string | null;
+  actorKind?: "human" | "agent";
+  scopeJson?: string | null;
+  status?: "open" | "running" | "review" | "merged" | "discarded";
   created: string;
   updated: string;
 }
@@ -182,6 +190,9 @@ export interface Project {
   id: string;
   name: string;
   ownerId: string;
+  workspacePath?: string;
+  defaultBranch?: string;
+  sprintBranch?: string;
   created: string;
   role?: ProjectRole;
 }

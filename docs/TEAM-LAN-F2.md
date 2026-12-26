@@ -480,5 +480,14 @@ UI:
   modelos solo `owner`, `GET /api/config` sin `apiKey` (solo `hasKey`), CORS por
   allowlist (localhost, LAN privada y `FRAGUA_CORS_ORIGINS`), rate limit en
   login (por cuenta) y registro (por IP). Verificado con `npm run smoke:security`.
-- **F2.1–F2.5 — ⏳ pendientes**: proyecto/tarea, worktrees y claims, merge queue,
+- **F2.1 Proyecto y tarea — ✅ implementado**: `projects.workspace_path` con repo
+  git propio bajo `%APPDATA%\fragua\projects\<id>` (o ruta del owner),
+  `sessions.project_id`/`worktree_path`/`branch`/`base_branch`/`actor_*`/`scope_json`/`status`;
+  `POST /api/projects/:id/tasks` y `GET /api/projects/:id/tasks`; un worktree por
+  tarea en `.fragua/worktrees/<proyecto>/<tarea>` con rama
+  `fragua/<usuario>/<tarea>` (el agente corre con ese `cwd`); membresía de
+  proyecto en sesiones, adjuntos, chat, runs y `/api/workspace?projectId|sessionId`;
+  borrar tarea limpia worktree/rama/adjuntos; UI pasa el proyecto al crear sesión
+  y muestra la rama. Verificado con `npm run smoke:projects`.
+- **F2.2–F2.5 — ⏳ pendientes**: claims/policy reales y jail, merge queue,
   manifiesto/perfiles y sprint/GitHub.
