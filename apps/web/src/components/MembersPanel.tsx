@@ -1,10 +1,12 @@
-import { useState } from "react";
-import type { ProjectMember, ProjectRole } from "../types.js";
+import { useEffect, useState } from "react";
+import { api } from "../api.js";
+import type { Invite, ProjectMember, ProjectRole, ServerRole } from "../types.js";
 
 export function MembersPanel({
   open,
   projectName,
   role,
+  serverRole,
   members,
   onClose,
   onAdd,
@@ -13,6 +15,7 @@ export function MembersPanel({
   open: boolean;
   projectName: string;
   role: ProjectRole | null;
+  serverRole: ServerRole | null;
   members: ProjectMember[];
   onClose: () => void;
   onAdd: (email: string, role: ProjectRole) => Promise<void>;
@@ -23,9 +26,24 @@ export function MembersPanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  if (!open) return null;
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [inviteRole, setInviteRole] = useState<ServerRole>("member");
+  const [invites, setInvites] = useState<Invite[]>([]);
+  const [inviteLink, setInviteLink] = useState<string | null>(null);
+  const [inviteBusy, setInviteBusy] = useState(false);
 
   const canManage = role === "owner" || role === "admin";
+  const canInvite = serverRole === "owner" || serverRole === "admin";
+
+  useEffect(() => {
+    if (!open || !canInvite) return;
+    void api
+      .invites()
+      .then(({ invites: list }) => setInvites(list))
+      .catch(() => undefined);
+  }, [open, canInvite]);
+
+  if (!open) return null;
 
   const add = async () => {
     if (!email.trim() || busy) return;
@@ -53,6 +71,49 @@ export function MembersPanel({
     }
   };
 
+  const refreshInvites = async () => {
+    const { invites: list } = await api.invites();
+    setInvites(list);
+  };
+
+  const createInvite = async () => {
+    if (inviteBusy) return;
+    setInviteBusy(true);
+    setError(null);
+    try {
+      const { invite } = await api.createInvite(inviteEmail.trim(), inviteRole);
+      setInviteLink(`${window.location.origin}/?invite=${encodeURIComponent(invite.token)}`);
+      setInviteEmail("");
+      await refreshInvites();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setInviteBusy(false);
+    }
+  };
+
+  const revokeInvite = async (token: string) => {
+    setInviteBusy(true);
+    setError(null);
+    try {
+      await api.revokeInvite(token);
+      setInviteLink((current) => (current?.includes(token) ? null : current));
+      await refreshInvites();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setInviteBusy(false);
+    }
+  };
+
+  const copy = (text: string) => {
+    void navigator.clipboard?.writeText(text);
+  };
+
+  const active = invites.filter(
+    (invite) => !invite.usedBy && new Date(invite.expires).getTime() > Date.now(),
+  );
+
   return (
     <div className="overlay" onClick={onClose}>
       <div className="drawer" onClick={(e) => e.stopPropagation()}>
@@ -72,6 +133,9 @@ export function MembersPanel({
                   <span className={`pill ${m.role === "owner" ? "ok" : ""}`}>
                     {m.role}
                   </span>
+                  {m.user.serverRole !== "member" && (
+                    <span className="pill small">servidor: {m.user.serverRole}</span>
+                  )}
                 </div>
                 <div className="muted small">{m.user.email}</div>
               </div>
@@ -92,7 +156,7 @@ export function MembersPanel({
 
         {canManage ? (
           <div className="custom">
-            <div className="section-label">Invitar usuario</div>
+            <div className="section-label">Añadir al proyecto</div>
             <div className="row gap wrap">
               <input
                 className="input"
@@ -116,11 +180,85 @@ export function MembersPanel({
               </button>
             </div>
             <p className="muted small">
-              El usuario debe tener cuenta. Si no, pídele que se registre primero.
+              El usuario debe tener cuenta. Si no, genera una invitación al servidor.
             </p>
           </div>
         ) : (
           <p className="muted small">Solo owner/admin pueden gestionar miembros.</p>
+        )}
+
+        {canInvite && (
+          <div className="custom">
+            <div className="section-label">Invitación al servidor</div>
+            <div className="row gap wrap">
+              <input
+                className="input"
+                placeholder="email (opcional)"
+                value={inviteEmail}
+                onChange={(e) => setInviteEmail(e.target.value)}
+              />
+              <select
+                className="select"
+                value={inviteRole}
+                onChange={(e) => setInviteRole(e.target.value as ServerRole)}
+              >
+                <option value="member">member</option>
+                <option value="admin">admin</option>
+              </select>
+              <button className="btn" disabled={inviteBusy} onClick={() => void createInvite()}>
+                Generar enlace
+              </button>
+            </div>
+            <p className="muted small">
+              El registro está cerrado. Comparte el enlace con la persona invitada.
+            </p>
+
+            {inviteLink && (
+              <div className="row gap wrap">
+                <input className="input" readOnly value={inviteLink} />
+                <button className="btn small" onClick={() => copy(inviteLink)}>
+                  Copiar
+                </button>
+              </div>
+            )}
+
+            {active.length > 0 && (
+              <div className="model-list">
+                {active.map((invite) => (
+                  <div key={invite.token} className="model-card">
+                    <div className="model-info">
+                      <div className="model-name">
+                        <span>{invite.email ?? "cualquier email"}</span>
+                        <span className="pill small">{invite.role}</span>
+                      </div>
+                      <div className="muted small">
+                        caduca {new Date(invite.expires).toLocaleDateString()}
+                      </div>
+                    </div>
+                    <div className="model-actions">
+                      <button
+                        className="btn small ghost"
+                        onClick={() =>
+                          copy(
+                            `${window.location.origin}/?invite=${encodeURIComponent(invite.token)}`,
+                          )
+                        }
+                      >
+                        Copiar
+                      </button>
+                      <button
+                        className="btn small danger"
+                        disabled={inviteBusy}
+                        onClick={() => void revokeInvite(invite.token)}
+                      >
+                        Revocar
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         )}
 
         {error && <div className="error-text small">{error}</div>}

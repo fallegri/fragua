@@ -5,6 +5,7 @@ export function Sidebar({
   currentId,
   workspace,
   autoApprove,
+  canAdmin,
   onNew,
   onSelect,
   onDelete,
@@ -16,6 +17,7 @@ export function Sidebar({
   currentId?: string;
   workspace: string;
   autoApprove: boolean;
+  canAdmin: boolean;
   onNew: () => void;
   onSelect: (id: string) => void;
   onDelete: (id: string) => void;
@@ -65,16 +67,27 @@ export function Sidebar({
       </div>
 
       <div className="sidebar-footer">
-        <button className="btn ghost wide" onClick={onOpenModels}>
-          ⚙ Modelos locales
-        </button>
-        <button className="workspace" onClick={onEditWorkspace} title="Cambiar workspace">
-          <span className="dot-live" /> {workspace || "sin workspace"}
-        </button>
-        <label className="toggle">
-          <input type="checkbox" checked={autoApprove} onChange={onToggleAutoApprove} />
-          <span>Aprobar todo automáticamente</span>
-        </label>
+        {canAdmin ? (
+          <>
+            <button className="btn ghost wide" onClick={onOpenModels}>
+              ⚙ Modelos locales
+            </button>
+            <button className="workspace" onClick={onEditWorkspace} title="Cambiar workspace">
+              <span className="dot-live" /> {workspace || "sin workspace"}
+            </button>
+            <label className="toggle">
+              <input type="checkbox" checked={autoApprove} onChange={onToggleAutoApprove} />
+              <span>Aprobar todo automáticamente</span>
+            </label>
+          </>
+        ) : (
+          <>
+            <div className="workspace" title="Workspace del servidor">
+              <span className="dot-live" /> {workspace || "sin workspace"}
+            </div>
+            <p className="muted small pad">La configuración la gestiona el owner.</p>
+          </>
+        )}
       </div>
     </aside>
   );

@@ -19,9 +19,10 @@
     "smoke:runtime": "tsx scripts/smoke-runtime.ts",
     "smoke:agent": "tsx scripts/smoke-agent.ts",
     "smoke:api": "tsx scripts/smoke-api.ts",
+    "smoke:security": "tsx scripts/smoke-security.ts",
     "init": "tsx scripts/init-config.ts",
     "hw": "tsx scripts/hw-check.ts",
-    "check": "npm run typecheck && npm run smoke && npm run smoke:runtime && npm run smoke:agent && npm run smoke:api"
+    "check": "npm run typecheck && npm run smoke && npm run smoke:runtime && npm run smoke:agent && npm run smoke:security && npm run smoke:api"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

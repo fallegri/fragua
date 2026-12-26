@@ -4,16 +4,20 @@ import type { User } from "../types.js";
 
 export function AuthScreen({
   bootstrap,
+  invite,
   onAuthed,
   onContinueLocal,
 }: {
   bootstrap: boolean;
+  invite?: string | null;
   onAuthed: (user: User) => void;
   onContinueLocal: () => void;
 }) {
   const [mode, setMode] = useState<"login" | "register">(
-    bootstrap ? "register" : "login",
+    bootstrap || invite ? "register" : "login",
   );
+  const [inviteCode, setInviteCode] = useState(invite ?? "");
+  const [showInvite, setShowInvite] = useState(false);
   const [email, setEmail] = useState("");
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
@@ -28,7 +32,12 @@ export function AuthScreen({
     try {
       const { user } =
         mode === "register"
-          ? await api.register(email, name, password)
+          ? await api.register(
+              email,
+              name,
+              password,
+              bootstrap ? undefined : inviteCode.trim(),
+            )
           : await api.login(email, password);
       onAuthed(user);
     } catch (err) {
@@ -45,7 +54,9 @@ export function AuthScreen({
         <p className="muted small">
           {bootstrap
             ? "Crea la cuenta del owner del equipo. Después podrás invitar a más usuarios."
-            : "Inicia sesión para continuar."}
+            : mode === "register"
+              ? "Completa la invitación para crear tu cuenta."
+              : "Inicia sesión para continuar."}
         </p>
 
         {mode === "register" && (
@@ -76,6 +87,17 @@ export function AuthScreen({
           required
         />
 
+        {mode === "register" && !bootstrap && (
+          <input
+            className="input"
+            placeholder="Código de invitación"
+            value={inviteCode}
+            onChange={(e) => setInviteCode(e.target.value)}
+            autoComplete="off"
+            required
+          />
+        )}
+
         {error && <div className="error-text small">{error}</div>}
 
         <button className="btn primary" type="submit" disabled={loading}>
@@ -87,16 +109,47 @@ export function AuthScreen({
         </button>
 
         <div className="row gap wrap">
-          {!bootstrap && (
+          {!bootstrap && mode === "login" && !showInvite && (
+            <button
+              className="btn ghost"
+              type="button"
+              onClick={() => setShowInvite(true)}
+            >
+              Tengo una invitación
+            </button>
+          )}
+          {!bootstrap && mode === "login" && showInvite && (
+            <input
+              className="input"
+              placeholder="Pega el código de invitación"
+              value={inviteCode}
+              onChange={(e) => setInviteCode(e.target.value)}
+              autoComplete="off"
+            />
+          )}
+          {!bootstrap && mode === "login" && showInvite && (
+            <button
+              className="btn"
+              type="button"
+              disabled={!inviteCode.trim()}
+              onClick={() => {
+                setError(null);
+                setMode("register");
+              }}
+            >
+              Continuar
+            </button>
+          )}
+          {!bootstrap && mode === "register" && (
             <button
               className="btn ghost"
               type="button"
               onClick={() => {
                 setError(null);
-                setMode(mode === "login" ? "register" : "login");
+                setMode("login");
               }}
             >
-              {mode === "login" ? "Crear cuenta" : "Ya tengo cuenta"}
+              Volver a iniciar sesión
             </button>
           )}
           {bootstrap && (

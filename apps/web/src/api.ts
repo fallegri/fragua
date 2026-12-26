@@ -5,6 +5,7 @@ import type {
   ChatMessage,
   HardwareReport,
   Info,
+  Invite,
   LocalModel,
   Mode,
   ModelInfo,
@@ -12,6 +13,7 @@ import type {
   ProjectMember,
   ProjectRole,
   RuntimeStatus,
+  ServerRole,
   Session,
   TreeNode,
   User,
@@ -55,12 +57,22 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ email, password }),
     }),
-  register: (email: string, name: string, password: string) =>
+  register: (email: string, name: string, password: string, invite?: string) =>
     json<{ user: User }>("/api/auth/register", {
       method: "POST",
-      body: JSON.stringify({ email, name, password }),
+      body: JSON.stringify({ email, name, password, ...(invite ? { invite } : {}) }),
     }),
   logout: () => json<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
+  invites: () => json<{ invites: Invite[] }>("/api/users/invites"),
+  createInvite: (email: string, role: ServerRole = "member") =>
+    json<{ invite: Invite }>("/api/users/invites", {
+      method: "POST",
+      body: JSON.stringify({ email: email || undefined, role }),
+    }),
+  revokeInvite: (token: string) =>
+    json<{ ok: boolean }>(`/api/users/invites/${encodeURIComponent(token)}`, {
+      method: "DELETE",
+    }),
   projects: () => json<{ projects: Project[] }>("/api/projects"),
   createProject: (name: string) =>
     json<{ project: Project }>("/api/projects", {

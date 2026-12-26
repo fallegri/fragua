@@ -146,11 +146,16 @@ try {
 
   // --- Cuentas: sesiones aisladas por usuario ------------------------------
 
-  async function register(email: string, name: string): Promise<string> {
+  async function register(email: string, name: string, invite?: string): Promise<string> {
     const res = await fetch(`${base}/api/auth/register`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ email, name, password: "password123" }),
+      body: JSON.stringify({
+        email,
+        name,
+        password: "password123",
+        ...(invite ? { invite } : {}),
+      }),
     });
     check(`registro ${email}`, res.status === 201, String(res.status));
     const cookies = res.headers.getSetCookie();
@@ -166,7 +171,18 @@ try {
     aliceSessions.sessions.some((s) => s.id === sessionId),
   );
 
-  const bob = await register("bob@example.com", "Bob");
+  const inviteRes = await fetch(`${base}/api/users/invites`, {
+    method: "POST",
+    headers: { "content-type": "application/json", cookie: alice },
+    body: JSON.stringify({ email: "bob@example.com", role: "member" }),
+  });
+  const inviteJson = (await inviteRes.json()) as { invite?: { token: string } };
+  check(
+    "invitación para Bob",
+    inviteRes.status === 201 && Boolean(inviteJson.invite?.token),
+    String(inviteRes.status),
+  );
+  const bob = await register("bob@example.com", "Bob", inviteJson.invite?.token);
   const bobSessions = (await (
     await fetch(`${base}/api/sessions`, { headers: { cookie: bob } })
   ).json()) as { sessions: { id: string }[] };

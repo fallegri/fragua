@@ -83,6 +83,9 @@ export default function App() {
   }, [refreshModels]);
 
   const active = Boolean(auth?.user) || anon;
+  const serverRole = auth?.user?.serverRole ?? null;
+  // La configuración del servidor (workspace, autoApprove, modelos) es solo del owner.
+  const canAdmin = anon || serverRole === "owner";
 
   const loadProjects = useCallback(async () => {
     try {
@@ -510,6 +513,7 @@ export default function App() {
     return (
       <AuthScreen
         bootstrap={auth.bootstrap}
+        invite={new URLSearchParams(window.location.search).get("invite")}
         onAuthed={(user) => {
           setAuth({ ...auth, user });
           setAnon(false);
@@ -528,6 +532,7 @@ export default function App() {
         currentId={current?.id}
         workspace={info?.workspace ?? ""}
         autoApprove={info?.autoApprove ?? false}
+        canAdmin={canAdmin}
         onNew={() => void newSession()}
         onSelect={(id) => void openSession(id)}
         onDelete={(id) => void deleteSession(id)}
@@ -818,7 +823,7 @@ export default function App() {
           members={members}
           onClose={() => setShowMembers(false)}
           onAdd={addMember}
-          onRemove={removeMember}
+          serverRole={serverRole} onRemove={removeMember}
         />
       )}
 

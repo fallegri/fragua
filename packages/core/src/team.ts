@@ -1,14 +1,18 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 export type ProjectRole = "owner" | "admin" | "member";
 
+/** Rol global del servidor. No depende del proyecto. */
+export type ServerRole = "owner" | "admin" | "member";
+
 export interface TeamUser {
   id: string;
   email: string;
   name: string;
+  serverRole: ServerRole;
   created: string;
 }
 
@@ -42,6 +46,26 @@ export interface CreateUserInput {
   email: string;
   name: string;
   passwordHash: string;
+  serverRole?: ServerRole;
+}
+
+/** Invitación para crear una cuenta. Sin email, sirve para cualquiera. */
+export interface Invite {
+  token: string;
+  email: string | null;
+  role: ServerRole;
+  createdBy: string;
+  created: string;
+  expires: string;
+  usedBy: string | null;
+  usedAt: string | null;
+}
+
+export interface CreateInviteInput {
+  createdBy: string;
+  email?: string | null;
+  role?: ServerRole;
+  ttlMs?: number;
 }
 
 function newId(prefix: string): string {
@@ -73,6 +97,7 @@ export class TeamStore {
         name          TEXT NOT NULL,
         password_hash TEXT NOT NULL,
         token_version INTEGER NOT NULL DEFAULT 0,
+        server_role   TEXT NOT NULL DEFAULT 'member',
         created       TEXT NOT NULL
       );
 
@@ -80,6 +105,7 @@ export class TeamStore {
         id        TEXT PRIMARY KEY,
         name      TEXT NOT NULL,
         owner_id  TEXT NOT NULL REFERENCES users(id),
+        workspace_path TEXT,
         created   TEXT NOT NULL
       );
 
@@ -92,6 +118,18 @@ export class TeamStore {
       );
 
       CREATE INDEX IF NOT EXISTS idx_members_user ON members(user_id);
+
+      CREATE TABLE IF NOT EXISTS invites (
+        token      TEXT PRIMARY KEY,
+        email      TEXT,
+        role       TEXT NOT NULL DEFAULT 'member',
+        created_by TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created    TEXT NOT NULL,
+        expires    TEXT NOT NULL,
+        used_by    TEXT REFERENCES users(id) ON DELETE SET NULL,
+        used_at    TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_invites_created ON invites(created);
     `);
 
     // Migración: DBs creadas antes de token_version.
@@ -100,6 +138,24 @@ export class TeamStore {
     }>;
     if (!columns.some((c) => c.name === "token_version")) {
       this.db.exec("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!columns.some((c) => c.name === "server_role")) {
+      this.db.exec("ALTER TABLE users ADD COLUMN server_role TEXT NOT NULL DEFAULT 'member'");
+    }
+
+    // Migración: en instalaciones anteriores el primer usuario pasa a owner.
+    const owners = this.db
+      .prepare("SELECT COUNT(*) AS n FROM users WHERE server_role = 'owner'")
+      .get() as { n: number };
+    if (Number(owners.n) === 0) {
+      const oldest = this.db
+        .prepare("SELECT id FROM users ORDER BY created LIMIT 1")
+        .get() as { id: string } | undefined;
+      if (oldest) {
+        this.db
+          .prepare("UPDATE users SET server_role = 'owner' WHERE id = ?")
+          .run(oldest.id);
+      }
     }
   }
 
@@ -121,19 +177,29 @@ export class TeamStore {
       id: newId("usr"),
       email,
       name: input.name.trim() || email.split("@")[0] || "usuario",
+      serverRole: input.serverRole ?? "member",
       created: new Date().toISOString(),
     };
     this.db
       .prepare(
-        "INSERT INTO users (id, email, name, password_hash, created) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO users (id, email, name, password_hash, server_role, created) VALUES (?, ?, ?, ?, ?, ?)",
       )
-      .run(user.id, user.email, user.name, input.passwordHash, user.created);
+      .run(
+        user.id,
+        user.email,
+        user.name,
+        input.passwordHash,
+        user.serverRole ?? "member",
+        user.created,
+      );
     return user;
   }
 
   getUser(id: string): TeamUser | undefined {
     const row = this.db
-      .prepare("SELECT id, email, name, created FROM users WHERE id = ?")
+      .prepare(
+        "SELECT id, email, name, server_role AS serverRole, created FROM users WHERE id = ?",
+      )
       .get(id) as TeamUser | undefined;
     return row;
   }
@@ -141,7 +207,7 @@ export class TeamStore {
   getUserByEmail(email: string): TeamUserRecord | undefined {
     const row = this.db
       .prepare(
-        "SELECT id, email, name, created, password_hash AS passwordHash FROM users WHERE email = ?",
+        "SELECT id, email, name, server_role AS serverRole, created, password_hash AS passwordHash FROM users WHERE email = ?",
       )
       .get(normalizeEmail(email)) as TeamUserRecord | undefined;
     return row;
@@ -149,8 +215,14 @@ export class TeamStore {
 
   listUsers(): TeamUser[] {
     return this.db
-      .prepare("SELECT id, email, name, created FROM users ORDER BY created")
+      .prepare(
+        "SELECT id, email, name, server_role AS serverRole, created FROM users ORDER BY created",
+      )
       .all() as unknown as TeamUser[];
+  }
+
+  deleteUser(id: string): void {
+    this.db.prepare("DELETE FROM users WHERE id = ?").run(id);
   }
 
   tokenVersion(userId: string): number {
@@ -226,7 +298,7 @@ export class TeamStore {
   listMembers(projectId: string): MemberView[] {
     const rows = this.db
       .prepare(
-        `SELECT u.id, u.email, u.name, u.created, m.role
+        `SELECT u.id, u.email, u.name, u.created, u.server_role AS serverRole, m.role
            FROM members m
            JOIN users u ON u.id = m.user_id
           WHERE m.project_id = ?
@@ -237,10 +309,11 @@ export class TeamStore {
       email: string;
       name: string;
       created: string;
+      serverRole: ServerRole;
       role: ProjectRole;
     }>;
     return rows.map((r) => ({
-      user: { id: r.id, email: r.email, name: r.name, created: r.created },
+      user: { id: r.id, email: r.email, name: r.name, created: r.created, serverRole: r.serverRole },
       role: r.role,
     }));
   }
@@ -260,6 +333,71 @@ export class TeamStore {
     this.db
       .prepare("DELETE FROM members WHERE project_id = ? AND user_id = ?")
       .run(projectId, userId);
+  }
+
+  // --- Invitaciones --------------------------------------------------------
+
+  createInvite(input: CreateInviteInput): Invite {
+    const created = new Date();
+    const invite: Invite = {
+      token: randomBytes(24).toString("base64url"),
+      email: input.email ? normalizeEmail(input.email) : null,
+      role: input.role === "admin" ? "admin" : "member",
+      createdBy: input.createdBy,
+      created: created.toISOString(),
+      expires: new Date(created.getTime() + (input.ttlMs ?? 7 * 24 * 60 * 60_000)).toISOString(),
+      usedBy: null,
+      usedAt: null,
+    };
+    this.db
+      .prepare(
+        "INSERT INTO invites (token, email, role, created_by, created, expires, used_by, used_at) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)",
+      )
+      .run(
+        invite.token,
+        invite.email,
+        invite.role,
+        invite.createdBy,
+        invite.created,
+        invite.expires,
+      );
+    return invite;
+  }
+
+  getInvite(token: string): Invite | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT token, email, role, created_by AS createdBy, created, expires,
+                used_by AS usedBy, used_at AS usedAt
+           FROM invites WHERE token = ?`,
+      )
+      .get(token) as Invite | undefined;
+    return row;
+  }
+
+  listInvites(): Invite[] {
+    return this.db
+      .prepare(
+        `SELECT token, email, role, created_by AS createdBy, created, expires,
+                used_by AS usedBy, used_at AS usedAt
+           FROM invites ORDER BY created DESC LIMIT 50`,
+      )
+      .all() as unknown as Invite[];
+  }
+
+  /** Marca la invitación como usada. Devuelve `false` si ya estaba usada. */
+  consumeInvite(token: string, userId: string): boolean {
+    const result = this.db
+      .prepare(
+        "UPDATE invites SET used_by = ?, used_at = ? WHERE token = ? AND used_by IS NULL",
+      )
+      .run(userId, new Date().toISOString(), token);
+    return Number(result.changes) > 0;
+  }
+
+  revokeInvite(token: string): boolean {
+    const result = this.db.prepare("DELETE FROM invites WHERE token = ?").run(token);
+    return Number(result.changes) > 0;
   }
 
   close(): void {

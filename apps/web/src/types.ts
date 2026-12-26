@@ -170,8 +170,11 @@ export interface User {
   id: string;
   email: string;
   name: string;
+  serverRole: ServerRole;
   created: string;
 }
+
+export type ServerRole = "owner" | "admin" | "member";
 
 export type ProjectRole = "owner" | "admin" | "member";
 
@@ -186,6 +189,17 @@ export interface Project {
 export interface ProjectMember {
   user: User;
   role: ProjectRole;
+}
+
+export interface Invite {
+  token: string;
+  email: string | null;
+  role: ServerRole;
+  createdBy: string;
+  created: string;
+  expires: string;
+  usedBy: string | null;
+  usedAt: string | null;
 }
 
 export interface AuthState {

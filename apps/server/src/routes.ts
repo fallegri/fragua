@@ -18,6 +18,8 @@ import {
   imageMime,
   type Mode,
   type ProjectRole,
+  type ServerRole,
+  type Invite,
   type TeamUser,
   type ToolCall,
   type ChatAttachment,
@@ -27,6 +29,7 @@ import {
 import { installLlamaServer, buildReport, detectHardware } from "@fragua/runtime";
 import { Run } from "./runs.js";
 import { extractPdfText, renderPdfPages } from "./pdf.js";
+import { FailureLimiter } from "./rate-limit.js";
 import type { AppState } from "./state.js";
 
 type Env = { Variables: { user?: TeamUser } };
@@ -34,7 +37,41 @@ type Env = { Variables: { user?: TeamUser } };
 export function createApp(state: AppState) {
   const app = new Hono<Env>();
 
-  app.use("/api/*", cors());
+  // Freno a fuerza bruta en login y a intentos de invitación en registro.
+  const loginLimiter = new FailureLimiter({
+    windowMs: 10 * 60_000,
+    max: 5,
+    blockMs: 15 * 60_000,
+  });
+  const registerLimiter = new FailureLimiter({
+    windowMs: 10 * 60_000,
+    max: 10,
+    blockMs: 15 * 60_000,
+  });
+
+  // CORS: el mismo origen no necesita cabecera; para orígenes cruzados solo
+  // permitimos localhost y rangos privados de LAN, más los de FRAGUA_CORS_ORIGINS.
+  const extraOrigins = (
+    process.env.FRAGUA_CORS_ORIGINS ??
+    process.env.CODEAI_CORS_ORIGINS ??
+    ""
+  )
+    .split(",")
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+  const lanOrigin =
+    /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?::\d+)?$/i;
+  const originAllowed = (origin: string | undefined): origin is string =>
+    Boolean(origin) && (lanOrigin.test(origin!) || extraOrigins.includes(origin!));
+  app.use(
+    "/api/*",
+    cors({
+      origin: (origin) => (originAllowed(origin) ? origin : null),
+      credentials: true,
+      allowMethods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
+      allowHeaders: ["Content-Type"],
+    }),
+  );
   app.onError((err, c) => {
     console.error("[api]", err);
     return c.json({ error: err.message }, 500);
@@ -70,6 +107,32 @@ export function createApp(state: AppState) {
     if (!user) return undefined;
     if ((payload.ver ?? 0) !== state.team.tokenVersion(user.id)) return undefined;
     return user;
+  }
+
+  /**
+   * Exige una cuenta con uno de los roles globales indicados. En modo local
+   * (sin usuarios) deja pasar: la máquina aún no tiene owner y se está configurando.
+   */
+  function requireServer(c: Context<Env>, ...roles: ServerRole[]) {
+    if (!state.team.hasUsers()) return undefined;
+    const user = c.get("user");
+    if (!user) return c.json({ error: "no autenticado" }, 401);
+    if (!roles.includes(user.serverRole)) return c.json({ error: "sin permiso" }, 403);
+    return undefined;
+  }
+
+  /** Config pública: nunca incluye `apiKey`; el cliente solo ve `hasKey`. */
+  function publicConfig() {
+    return {
+      ...state.config,
+      providers: state.config.providers.map(({ apiKey: _apiKey, ...provider }) => provider),
+    };
+  }
+
+  /** Datos de la petición para limitar intentos por IP (si el adaptador la expone). */
+  function clientIp(c: Context<Env>): string {
+    const env = c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined;
+    return env?.incoming?.socket?.remoteAddress ?? "local";
   }
 
   /**
@@ -132,6 +195,7 @@ export function createApp(state: AppState) {
       email?: string;
       name?: string;
       password?: string;
+      invite?: string;
     };
     const email = (body.email ?? "").trim().toLowerCase();
     const password = body.password ?? "";
@@ -144,14 +208,51 @@ export function createApp(state: AppState) {
     if (state.team.getUserByEmail(email)) {
       return c.json({ error: "email ya registrado" }, 409);
     }
+
     const firstUser = !state.team.hasUsers();
+    const limiterKey = `register:${clientIp(c)}`;
+    const retryAfter = registerLimiter.retryAfter(limiterKey);
+    if (retryAfter > 0) {
+      c.header("Retry-After", String(retryAfter));
+      return c.json({ error: `demasiados intentos; espera ${retryAfter}s` }, 429);
+    }
+
+    let serverRole: ServerRole = "owner";
+    let invite: Invite | undefined;
+    if (!firstUser) {
+      const token = typeof body.invite === "string" ? body.invite.trim() : "";
+      if (!token) {
+        registerLimiter.fail(limiterKey);
+        return c.json(
+          { error: "el registro está cerrado: necesitas una invitación" },
+          403,
+        );
+      }
+      invite = state.team.getInvite(token);
+      if (!invite || invite.usedBy || new Date(invite.expires).getTime() <= Date.now()) {
+        registerLimiter.fail(limiterKey);
+        return c.json({ error: "invitación inválida, usada o caducada" }, 403);
+      }
+      if (invite.email && invite.email !== email) {
+        registerLimiter.fail(limiterKey);
+        return c.json({ error: "la invitación es para otro email" }, 403);
+      }
+      serverRole = invite.role === "admin" ? "admin" : "member";
+    }
+
     const user = state.team.createUser({
       email,
       name: body.name ?? "",
       passwordHash: hashPassword(password),
+      serverRole,
     });
+    if (invite && !state.team.consumeInvite(invite.token, user.id)) {
+      state.team.deleteUser(user.id);
+      return c.json({ error: "la invitación ya fue usada" }, 409);
+    }
     // Las conversaciones que ya existían sin cuentas pasan a ser del owner.
     if (firstUser) state.sessions.adoptOrphans(user.id);
+    registerLimiter.clear(limiterKey);
     issueSession(c, user.id);
     return c.json({ user }, 201);
   });
@@ -161,15 +262,29 @@ export function createApp(state: AppState) {
       email?: string;
       password?: string;
     };
-    const record = state.team.getUserByEmail((body.email ?? "").trim());
+    const email = (body.email ?? "").trim().toLowerCase();
+    const limiterKey = `login:${email || "vacio"}`;
+    const retryAfter = loginLimiter.retryAfter(limiterKey);
+    if (retryAfter > 0) {
+      c.header("Retry-After", String(retryAfter));
+      return c.json({ error: `demasiados intentos fallidos; espera ${retryAfter}s` }, 429);
+    }
+    const record = state.team.getUserByEmail(email);
     if (!record || !verifyPassword(body.password ?? "", record.passwordHash)) {
+      const blocked = loginLimiter.fail(limiterKey);
+      if (blocked > 0) {
+        c.header("Retry-After", String(blocked));
+        return c.json({ error: `demasiados intentos fallidos; espera ${blocked}s` }, 429);
+      }
       return c.json({ error: "credenciales inválidas" }, 401);
     }
+    loginLimiter.clear(limiterKey);
     issueSession(c, record.id);
     const user: TeamUser = {
       id: record.id,
       email: record.email,
       name: record.name,
+      serverRole: record.serverRole,
       created: record.created,
     };
     return c.json({ user });
@@ -185,6 +300,55 @@ export function createApp(state: AppState) {
   app.get("/api/auth/me", (c) => {
     const user = currentUser(c);
     return c.json({ user: user ?? null, bootstrap: !state.team.hasUsers() });
+  });
+
+  // --- Invitaciones al servidor (solo owner/admin) --------------------------
+
+  app.get("/api/users/invites", (c) => {
+    if (!state.team.hasUsers()) {
+      return c.json({ error: "aún no hay cuentas: registra primero el owner" }, 401);
+    }
+    const denied = requireServer(c, "owner", "admin");
+    if (denied) return denied;
+    return c.json({ invites: state.team.listInvites() });
+  });
+
+  app.post("/api/users/invites", async (c) => {
+    if (!state.team.hasUsers()) {
+      return c.json({ error: "aún no hay cuentas: registra primero el owner" }, 401);
+    }
+    const denied = requireServer(c, "owner", "admin");
+    if (denied) return denied;
+    const user = c.get("user");
+    if (!user) return c.json({ error: "no autenticado" }, 401);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      email?: string;
+      role?: string;
+    };
+    const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+    if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+      return c.json({ error: "email inválido" }, 400);
+    }
+    if (body.role !== undefined && body.role !== "admin" && body.role !== "member") {
+      return c.json({ error: "rol inválido (admin o member)" }, 400);
+    }
+    const invite = state.team.createInvite({
+      createdBy: user.id,
+      email: email || null,
+      role: body.role === "admin" ? "admin" : "member",
+    });
+    return c.json({ invite }, 201);
+  });
+
+  app.delete("/api/users/invites/:token", (c) => {
+    if (!state.team.hasUsers()) {
+      return c.json({ error: "aún no hay cuentas: registra primero el owner" }, 401);
+    }
+    const denied = requireServer(c, "owner", "admin");
+    if (denied) return denied;
+    const ok = state.team.revokeInvite(c.req.param("token"));
+    if (!ok) return c.json({ error: "invitación no encontrada" }, 404);
+    return c.json({ ok: true });
   });
 
   // --- Mi IA: endpoints de inferencia por usuario --------------------------
@@ -442,6 +606,8 @@ export function createApp(state: AppState) {
   );
 
   app.post("/api/models/:id/download", (c) => {
+    const denied = requireServer(c, "owner");
+    if (denied) return denied;
     const id = c.req.param("id");
     if (!state.runtime.get(id)) return c.json({ error: `Modelo desconocido: ${id}` }, 404);
     if (state.runtime.isDownloading(id)) {
@@ -452,22 +618,30 @@ export function createApp(state: AppState) {
   });
 
   app.post("/api/models/:id/cancel", (c) => {
+    const denied = requireServer(c, "owner");
+    if (denied) return denied;
     state.runtime.cancelDownload(c.req.param("id"));
     return c.json({ ok: true });
   });
 
   app.post("/api/models/:id/load", (c) => {
+    const denied = requireServer(c, "owner");
+    if (denied) return denied;
     const id = c.req.param("id");
     void state.runtime.load(id).catch((err) => state.log(`carga: ${err.message}`));
     return c.json({ started: true }, 202);
   });
 
   app.post("/api/models/unload", (c) => {
+    const denied = requireServer(c, "owner");
+    if (denied) return denied;
     void state.runtime.unload();
     return c.json({ ok: true });
   });
 
   app.post("/api/models/custom", async (c) => {
+    const denied = requireServer(c, "owner");
+    if (denied) return denied;
     const body = (await c.req.json().catch(() => ({}))) as {
       repo?: string;
       file?: string;
@@ -489,11 +663,15 @@ export function createApp(state: AppState) {
   });
 
   app.delete("/api/models/:id", (c) => {
+    const denied = requireServer(c, "owner");
+    if (denied) return denied;
     state.runtime.remove(c.req.param("id"));
     return c.json({ ok: true });
   });
 
   app.post("/api/models/import", async (c) => {
+    const denied = requireServer(c, "owner");
+    if (denied) return denied;
     const body = (await c.req.json().catch(() => ({}))) as {
       path?: string;
       mmprojPath?: string;
@@ -515,6 +693,8 @@ export function createApp(state: AppState) {
   });
 
   app.post("/api/models/binary/install", async (c) => {
+    const denied = requireServer(c, "owner");
+    if (denied) return denied;
     const body = (await c.req.json().catch(() => ({}))) as {
       backend?: "auto" | "cuda" | "vulkan" | "cpu";
     };
@@ -928,7 +1108,7 @@ export function createApp(state: AppState) {
 
   app.get("/api/config", (c) =>
     c.json({
-      config: state.config,
+      config: publicConfig(),
       providers: state.config.providers.map((p) => ({
         id: p.id,
         kind: p.kind,
@@ -940,14 +1120,55 @@ export function createApp(state: AppState) {
   );
 
   app.patch("/api/config", async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as Partial<{
+    const denied = requireServer(c, "owner");
+    if (denied) return denied;
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const allowed = new Set([
+      "workspace",
+      "autoApprove",
+      "defaultModel",
+      "systemExtra",
+    ]);
+    for (const key of Object.keys(body)) {
+      if (!allowed.has(key)) {
+        return c.json({ error: `campo no permitido en config: ${key}` }, 400);
+      }
+    }
+    const patch: Partial<{
       workspace: string;
       autoApprove: boolean;
       defaultModel: string;
       systemExtra: string;
-    }>;
-    const next = state.updateConfig(body);
-    return c.json({ config: next });
+    }> = {};
+    if (body.workspace !== undefined) {
+      if (typeof body.workspace !== "string" || !body.workspace.trim()) {
+        return c.json({ error: "workspace debe ser una ruta no vacía" }, 400);
+      }
+      patch.workspace = path.resolve(body.workspace.trim());
+    }
+    if (body.autoApprove !== undefined) {
+      if (typeof body.autoApprove !== "boolean") {
+        return c.json({ error: "autoApprove debe ser booleano" }, 400);
+      }
+      patch.autoApprove = body.autoApprove;
+    }
+    if (body.defaultModel !== undefined) {
+      if (typeof body.defaultModel !== "string" || !body.defaultModel.trim()) {
+        return c.json({ error: "defaultModel debe ser un texto no vacío" }, 400);
+      }
+      patch.defaultModel = body.defaultModel.trim();
+    }
+    if (body.systemExtra !== undefined) {
+      if (typeof body.systemExtra !== "string") {
+        return c.json({ error: "systemExtra debe ser texto" }, 400);
+      }
+      patch.systemExtra = body.systemExtra;
+    }
+    if (!Object.keys(patch).length) {
+      return c.json({ error: "sin cambios válidos" }, 400);
+    }
+    const next = state.updateConfig(patch);
+    return c.json({ config: { ...next, providers: next.providers.map(({ apiKey: _apiKey, ...p }) => p) } });
   });
 
   return app;
