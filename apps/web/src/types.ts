@@ -243,6 +243,62 @@ export interface AuditEntry {
   detail: string;
 }
 
+// --- Merge queue (F2.3) ----------------------------------------------------
+
+export type MergeStatus = "open" | "queued" | "checking" | "merged" | "conflict" | "rejected";
+export type MergeDecision = "approve" | "reject";
+
+export interface MergeDiffFile {
+  path: string;
+  additions: number;
+  deletions: number;
+}
+
+export interface MergeDiffStat {
+  files: MergeDiffFile[];
+  fileCount: number;
+  additions: number;
+  deletions: number;
+}
+
+export interface MergeApproval {
+  mergeId: string;
+  userId: string;
+  decision: MergeDecision;
+  created: string;
+  updated: string;
+  userName: string | null;
+}
+
+export interface MergeRequest {
+  id: string;
+  projectId: string;
+  sessionId: string;
+  authorId: string;
+  sourceBranch: string;
+  targetBranch: string;
+  status: MergeStatus;
+  diffStat: MergeDiffStat | null;
+  conflictFiles: string[];
+  checkOutput: string | null;
+  lastError: string | null;
+  queuedAt: string | null;
+  created: string;
+  updated: string;
+  mergedAt: string | null;
+  approvals: MergeApproval[];
+  title: string | null;
+  authorName: string | null;
+}
+
+export interface MergeDiffResult {
+  merge: MergeRequest;
+  diff: string;
+  truncated: boolean;
+  files: MergeDiffFile[];
+  diffStat: MergeDiffStat;
+}
+
 // --- Mi IA (F3) ------------------------------------------------------------
 
 export type UserProviderKind = "openai" | "anthropic";

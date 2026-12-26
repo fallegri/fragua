@@ -113,6 +113,59 @@ export interface AuditEntry {
   detail: string;
 }
 
+/** Estado de un merge request en la cola (F2.3). */
+export type MergeStatus =
+  | "open"
+  | "queued"
+  | "checking"
+  | "merged"
+  | "conflict"
+  | "rejected";
+
+export type MergeDecision = "approve" | "reject";
+
+export interface MergeRequest {
+  id: string;
+  projectId: string;
+  sessionId: string;
+  authorId: string;
+  sourceBranch: string;
+  targetBranch: string;
+  status: MergeStatus;
+  /** JSON con el diff stat (archivos, altas, bajas). */
+  diffStat: string | null;
+  /** JSON con la lista de archivos en conflicto. */
+  conflictFiles: string | null;
+  /** Salida agregada de los checks del merge. */
+  checkOutput: string | null;
+  lastError: string | null;
+  queuedAt: string | null;
+  created: string;
+  updated: string;
+  mergedAt: string | null;
+}
+
+export interface MergeApproval {
+  mergeId: string;
+  userId: string;
+  decision: MergeDecision;
+  created: string;
+  updated: string;
+}
+
+export type MergeRequestPatch = Partial<
+  Pick<
+    MergeRequest,
+    | "status"
+    | "diffStat"
+    | "conflictFiles"
+    | "checkOutput"
+    | "lastError"
+    | "queuedAt"
+    | "mergedAt"
+  >
+>;
+
 /**
  * Normaliza una ruta de claim: minúsculas, `/`, sin `./` ni `/` inicial.
  * En Windows es obligatorio para que `Src\Auth.ts` y `src/auth.ts` colisionen.
@@ -218,6 +271,36 @@ export class TeamStore {
         detail     TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_audit_project ON audit_log(project_id, id);
+
+      CREATE TABLE IF NOT EXISTS merge_requests (
+        id             TEXT PRIMARY KEY,
+        project_id     TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        session_id     TEXT NOT NULL,
+        author_id      TEXT NOT NULL,
+        source_branch  TEXT NOT NULL,
+        target_branch  TEXT NOT NULL,
+        status         TEXT NOT NULL DEFAULT 'open',
+        diff_stat      TEXT,
+        conflict_files TEXT,
+        check_output   TEXT,
+        last_error     TEXT,
+        queued_at      TEXT,
+        created        TEXT NOT NULL,
+        updated        TEXT NOT NULL,
+        merged_at      TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_merges_project
+        ON merge_requests(project_id, status, queued_at);
+      CREATE INDEX IF NOT EXISTS idx_merges_session ON merge_requests(session_id);
+
+      CREATE TABLE IF NOT EXISTS merge_approvals (
+        merge_id  TEXT NOT NULL REFERENCES merge_requests(id) ON DELETE CASCADE,
+        user_id   TEXT NOT NULL,
+        decision  TEXT NOT NULL,
+        created   TEXT NOT NULL,
+        updated   TEXT NOT NULL,
+        PRIMARY KEY (merge_id, user_id)
+      );
     `);
 
     // Migración: DBs creadas antes de token_version.
@@ -713,6 +796,189 @@ export class TeamStore {
       .prepare("DELETE FROM file_claims WHERE project_id = ? AND path_key = ?")
       .run(projectId, holder.pathKey);
     return holder;
+  }
+
+  // --- Merge requests (F2.3) --------------------------------------------
+
+  private readonly mergeColumns = `id, project_id AS projectId, session_id AS sessionId,
+    author_id AS authorId, source_branch AS sourceBranch, target_branch AS targetBranch,
+    status, diff_stat AS diffStat, conflict_files AS conflictFiles,
+    check_output AS checkOutput, last_error AS lastError, queued_at AS queuedAt,
+    created, updated, merged_at AS mergedAt`;
+
+  createMergeRequest(input: {
+    projectId: string;
+    sessionId: string;
+    authorId: string;
+    sourceBranch: string;
+    targetBranch: string;
+    diffStat?: string | null;
+  }): MergeRequest {
+    const now = new Date().toISOString();
+    const merge: MergeRequest = {
+      id: newId("mr"),
+      projectId: input.projectId,
+      sessionId: input.sessionId,
+      authorId: input.authorId,
+      sourceBranch: input.sourceBranch,
+      targetBranch: input.targetBranch,
+      status: "open",
+      diffStat: input.diffStat ?? null,
+      conflictFiles: null,
+      checkOutput: null,
+      lastError: null,
+      queuedAt: null,
+      created: now,
+      updated: now,
+      mergedAt: null,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO merge_requests (
+           id, project_id, session_id, author_id, source_branch, target_branch,
+           status, diff_stat, conflict_files, check_output, last_error,
+           queued_at, created, updated, merged_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        merge.id,
+        merge.projectId,
+        merge.sessionId,
+        merge.authorId,
+        merge.sourceBranch,
+        merge.targetBranch,
+        merge.status,
+        merge.diffStat,
+        merge.conflictFiles,
+        merge.checkOutput,
+        merge.lastError,
+        merge.queuedAt,
+        merge.created,
+        merge.updated,
+        merge.mergedAt,
+      );
+    return merge;
+  }
+
+  getMergeRequest(id: string): MergeRequest | undefined {
+    return this.db
+      .prepare(`SELECT ${this.mergeColumns} FROM merge_requests WHERE id = ?`)
+      .get(id) as MergeRequest | undefined;
+  }
+
+  listMergeRequests(projectId: string): MergeRequest[] {
+    return this.db
+      .prepare(
+        `SELECT ${this.mergeColumns} FROM merge_requests
+          WHERE project_id = ? ORDER BY created DESC, id DESC`,
+      )
+      .all(projectId) as unknown as MergeRequest[];
+  }
+
+  listMergeRequestsForSession(sessionId: string): MergeRequest[] {
+    return this.db
+      .prepare(
+        `SELECT ${this.mergeColumns} FROM merge_requests
+          WHERE session_id = ? ORDER BY created DESC, id DESC`,
+      )
+      .all(sessionId) as unknown as MergeRequest[];
+  }
+
+  nextQueuedMerge(projectId: string): MergeRequest | undefined {
+    return this.db
+      .prepare(
+        `SELECT ${this.mergeColumns} FROM merge_requests
+          WHERE project_id = ? AND status = 'queued'
+          ORDER BY COALESCE(queued_at, created) ASC, id ASC
+          LIMIT 1`,
+      )
+      .get(projectId) as MergeRequest | undefined;
+  }
+
+  updateMergeRequest(id: string, patch: MergeRequestPatch): MergeRequest {
+    const current = this.getMergeRequest(id);
+    if (!current) throw new Error(`Merge request no encontrado: ${id}`);
+    const next: MergeRequest = {
+      ...current,
+      ...patch,
+      updated: new Date().toISOString(),
+    };
+    this.db
+      .prepare(
+        `UPDATE merge_requests
+            SET status = ?, diff_stat = ?, conflict_files = ?, check_output = ?,
+                last_error = ?, queued_at = ?, updated = ?, merged_at = ?
+          WHERE id = ?`,
+      )
+      .run(
+        next.status,
+        next.diffStat,
+        next.conflictFiles,
+        next.checkOutput,
+        next.lastError,
+        next.queuedAt,
+        next.updated,
+        next.mergedAt,
+        id,
+      );
+    return next;
+  }
+
+  listMergeApprovals(mergeId: string): MergeApproval[] {
+    return this.db
+      .prepare(
+        `SELECT merge_id AS mergeId, user_id AS userId, decision,
+                created, updated
+           FROM merge_approvals WHERE merge_id = ? ORDER BY updated DESC, user_id`,
+      )
+      .all(mergeId) as unknown as MergeApproval[];
+  }
+
+  setMergeApproval(mergeId: string, userId: string, decision: MergeDecision): MergeApproval {
+    const now = new Date().toISOString();
+    const existing = this.db
+      .prepare(
+        "SELECT created FROM merge_approvals WHERE merge_id = ? AND user_id = ?",
+      )
+      .get(mergeId, userId) as { created: string } | undefined;
+    const approval: MergeApproval = {
+      mergeId,
+      userId,
+      decision,
+      created: existing?.created ?? now,
+      updated: now,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO merge_approvals (merge_id, user_id, decision, created, updated)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(merge_id, user_id)
+         DO UPDATE SET decision = excluded.decision, updated = excluded.updated`,
+      )
+      .run(mergeId, userId, decision, approval.created, approval.updated);
+    return approval;
+  }
+
+  hasCheckingMergeForSession(sessionId: string): boolean {
+    const row = this.db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM merge_requests WHERE session_id = ? AND status = 'checking'",
+      )
+      .get(sessionId) as { n: number };
+    return Number(row.n) > 0;
+  }
+
+  /** Descarta merges pendientes de una tarea (open/queued/conflict) al borrarla. */
+  rejectPendingMergesForSession(sessionId: string, reason: string): number {
+    const now = new Date().toISOString();
+    const result = this.db
+      .prepare(
+        `UPDATE merge_requests
+            SET status = 'rejected', last_error = ?, queued_at = NULL, updated = ?
+          WHERE session_id = ? AND status IN ('open', 'queued', 'conflict')`,
+      )
+      .run(reason, now, sessionId);
+    return Number(result.changes);
   }
 
   // --- Auditoría -----------------------------------------------------------

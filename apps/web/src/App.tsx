@@ -4,6 +4,7 @@ import { AuthScreen } from "./components/AuthScreen.js";
 import { Chat } from "./components/Chat.js";
 import { ClaimsPanel } from "./components/ClaimsPanel.js";
 import { MembersPanel } from "./components/MembersPanel.js";
+import { MergeQueuePanel } from "./components/MergeQueuePanel.js";
 import { ModelsPanel } from "./components/ModelsPanel.js";
 import { MyAIPanel } from "./components/MyAIPanel.js";
 import { Sidebar } from "./components/Sidebar.js";
@@ -63,6 +64,8 @@ export default function App() {
   const [members, setMembers] = useState<ProjectMember[]>([]);
   const [showMembers, setShowMembers] = useState(false);
   const [showClaims, setShowClaims] = useState(false);
+  const [showMerges, setShowMerges] = useState(false);
+  const [openingReview, setOpeningReview] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -509,6 +512,28 @@ export default function App() {
     setMembers(next);
   };
 
+  /** Abre la revisión (merge request) de la tarea actual y muestra la cola. */
+  const openCurrentReview = async () => {
+    if (!project || !current?.branch || openingReview) return;
+    setOpeningReview(true);
+    setError(null);
+    try {
+      await api.openMerge(project.id, current.id);
+      setSessions((prev) =>
+        prev.map((s) => (s.id === current.id ? { ...s, status: "review" } : s)),
+      );
+      setCurrent((prev) =>
+        prev && prev.id === current.id ? { ...prev, status: "review" } : prev,
+      );
+      setShowMerges(true);
+      void refreshSessions();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setOpeningReview(false);
+    }
+  };
+
   const logout = async () => {
     await api.logout().catch(() => undefined);
     setAuth({ user: null, bootstrap: false });
@@ -608,6 +633,26 @@ export default function App() {
                     >
                       Claims
                     </button>
+                    <button
+                      className="btn small ghost"
+                      onClick={() => setShowMerges(true)}
+                      title="Merge queue: MRs, diff, aprobaciones, checks y conflictos"
+                    >
+                      Merges
+                    </button>
+                    {current &&
+                      current.projectId === project.id &&
+                      current.branch &&
+                      current.status !== "merged" && (
+                        <button
+                          className="btn small"
+                          disabled={openingReview}
+                          onClick={() => void openCurrentReview()}
+                          title="Abrir un merge request para esta tarea (snapshot + diff)"
+                        >
+                          {openingReview ? "Abriendo…" : "Abrir revisión"}
+                        </button>
+                      )}
                   </>
                 )}
                 <button
@@ -866,6 +911,28 @@ export default function App() {
             members={members}
             currentUserId={auth.user?.id ?? null}
             onClose={() => setShowClaims(false)}
+          />
+          <MergeQueuePanel
+            open={showMerges}
+            projectId={project.id}
+            projectName={project.name}
+            role={project.role ?? null}
+            serverRole={serverRole}
+            currentUserId={auth.user?.id ?? null}
+            onClose={() => setShowMerges(false)}
+            onChanged={() => {
+              void refreshSessions();
+              if (current) {
+                void api
+                  .getSession(current.id)
+                  .then((res) => {
+                    setCurrent((prev) =>
+                      prev && prev.id === res.session.id ? res.session : prev,
+                    );
+                  })
+                  .catch(() => undefined);
+              }
+            }}
           />
         </>
       )}

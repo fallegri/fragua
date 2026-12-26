@@ -75,10 +75,11 @@ GTX 1070 8 GB (Pascal, sin FlashAttention) + 32 GB RAM.
 - **F1 ✅** servidor LAN (`0.0.0.0`), auth (scrypt + cookie HMAC revocable),
   proyectos y miembros con roles. Ver [TEAM-LAN-F1.md](./TEAM-LAN-F1.md).
 - **F2 ⏳** trabajo paralelo por roles. F2.0 seguridad ✅, F2.1 proyecto/tarea
-  (repo y worktree por tarea, membresía, UI de proyecto) ✅ y F2.2
+  (repo y worktree por tarea, membresía, UI de proyecto) ✅, F2.2
   claims/policy/auditoría (TTL, backoff, relevo, break-glass, jail realpath,
-  `run_bash` solo owner/admin, panel Claims) ✅; F2.3–F2.5 pendientes (merge
-  queue, perfiles y sprint/GitHub). Plan en
+  `run_bash` solo owner/admin, panel Claims) ✅ y F2.3 merge queue (MR, diff,
+  aprobaciones *four eyes*, cola serializada con lock, checks, conflictos,
+  panel Merges) ✅; F2.4–F2.5 pendientes (perfiles y sprint/GitHub). Plan en
   [TEAM-LAN-F2.md](./TEAM-LAN-F2.md).
 - **F3 ✅** «Mi IA» por usuario, visión y PDF. Ver
   [TEAM-LAN-F3.md](./TEAM-LAN-F3.md).

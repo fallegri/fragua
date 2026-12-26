@@ -11,6 +11,8 @@ import type {
   LocalModel,
   Mode,
   ModelInfo,
+  MergeDiffResult,
+  MergeRequest,
   Project,
   ProjectMember,
   ProjectRole,
@@ -131,6 +133,31 @@ export const api = {
     ),
   audit: (projectId: string, limit = 200) =>
     json<{ entries: AuditEntry[] }>(`/api/projects/${projectId}/audit?limit=${limit}`),
+  merges: (projectId: string) =>
+    json<{ merges: MergeRequest[] }>(`/api/projects/${projectId}/merges`),
+  openMerge: (projectId: string, sessionId: string) =>
+    json<{ merge: MergeRequest }>(`/api/projects/${projectId}/merges`, {
+      method: "POST",
+      body: JSON.stringify({ sessionId }),
+    }),
+  mergeDiff: (projectId: string, mergeId: string) =>
+    json<MergeDiffResult>(`/api/projects/${projectId}/merges/${mergeId}/diff`),
+  approveMerge: (projectId: string, mergeId: string) =>
+    json<{ merge: MergeRequest }>(`/api/projects/${projectId}/merges/${mergeId}/approve`, {
+      method: "POST",
+    }),
+  rejectMerge: (projectId: string, mergeId: string) =>
+    json<{ merge: MergeRequest }>(`/api/projects/${projectId}/merges/${mergeId}/reject`, {
+      method: "POST",
+    }),
+  queueMerge: (projectId: string, mergeId: string) =>
+    json<{ merge: MergeRequest }>(`/api/projects/${projectId}/merges/${mergeId}/queue`, {
+      method: "POST",
+    }),
+  cancelMerge: (projectId: string, mergeId: string) =>
+    json<{ merge: MergeRequest }>(`/api/projects/${projectId}/merges/${mergeId}/cancel`, {
+      method: "POST",
+    }),
   getSession: (id: string) =>
     json<{ session: Session; messages: ChatMessage[] }>(`/api/sessions/${id}`),
   patchSession: (id: string, patch: Partial<Pick<Session, "title" | "model" | "mode">>) =>

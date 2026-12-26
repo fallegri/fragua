@@ -18,3 +18,4 @@ export * from "./agent.js";
 export * from "./prompt.js";
 export * from "./policy.js";
 export * from "./worktree.js";
+export * from "./merge.js";

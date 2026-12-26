@@ -340,6 +340,33 @@ open ──▶ queued ──▶ checking ──▶ merged
 - La rama del sprint se consolida a `main` al cerrar el sprint, con tag
   (`sprint-01`) y backup. Ahí sí entra GitHub (F2.5).
 
+Implementado en F2.3 (`MergeService` en `packages/core/src/merge.ts`,
+`smoke:merge`):
+
+- Tablas `merge_requests` y `merge_approvals` en `team.db`.
+- `open` (autor o admin): snapshot de los cambios del worktree de la tarea,
+  estado de sesión `review`, diff/stat contra la rama base; rechaza duplicar un
+  MR activo por tarea.
+- `approve`/`reject`: *four eyes* — el autor no vota su propio MR; un rechazo
+  activo deja el MR `rejected` y bloquea el encolado hasta que el revisor cambie
+  su decisión.
+- `queue` (solo `owner`/`admin` del servidor o del proyecto): exige al menos una
+  aprobación de alguien distinto del autor y cero rechazos activos.
+- `checking`: un solo merge por proyecto (lock en memoria + orden FIFO de
+  `queued_at`); el merge se prueba en un worktree temporal detached
+  (`.fragua/merges/<proyecto>/<mr>`) con `git merge --no-ff --no-commit`; se
+  corren los checks y solo si pasan se confirma y se avanza `main` (limpieza de
+  worktree/rama de tarea y liberación de claims, sesión `merged`).
+- `conflict`: el merge se deja iniciado en el worktree de la tarea para que el
+  autor resuelva (`conflictFiles` con los archivos), sin bloquear la cola; tras
+  resolver se re-encola el mismo MR.
+- Checks: `FRAGUA_MERGE_CHECKS` (JSON) si está definido, si no `checks` de
+  `fragua.project.json`, si no los scripts `typecheck`/`smoke`/`test` de
+  `package.json`; timeout `FRAGUA_MERGE_CHECK_TIMEOUT_MS`. Un check fallido deja
+  el MR `rejected` con la salida recortada y no toca `main`.
+- `cancel`: autor o admin (no en `checking`/`merged`); borrar una tarea cancela
+  sus MRs pendientes (`merge.cancel`). Auditoría de todo el ciclo (`merge.*`).
+
 ## 9. `run_bash`: el agujero conocido
 
 Mientras exista shell libre, un miembro puede salirse del worktree o tocar la
@@ -410,8 +437,13 @@ Endpoints nuevos o cambiados:
 | `POST` | `/api/projects/:id/claims/:key/request` | developer+ | Pide relevo |
 | `POST` | `/api/tasks/:id/scope/expand` | autor | Solicitud de expansión |
 | `POST` | `/api/tasks/:id/scope/approve` | dueño dominio | Aprueba expansión |
-| `POST` | `/api/projects/:id/merges` | `approve:merge` | Encola merge |
-| `GET` | `/api/projects/:id/merges` | miembro | Estado de la cola |
+| `POST` | `/api/projects/:id/merges` | autor/admin | Abre MR (`{sessionId}`): snapshot + diff |
+| `GET` | `/api/projects/:id/merges` | miembro | Lista MRs de la cola |
+| `GET` | `/api/projects/:id/merges/:mergeId` | miembro | Detalle de un MR |
+| `GET` | `/api/projects/:id/merges/:mergeId/diff` | miembro | Diff y stat del MR |
+| `POST` | `/api/projects/:id/merges/:mergeId/approve\|reject` | no autor | Voto *four eyes* |
+| `POST` | `/api/projects/:id/merges/:mergeId/queue` | owner/admin | Encola/re-encola el merge |
+| `POST` | `/api/projects/:id/merges/:mergeId/cancel` | autor/admin | Cancela un MR pendiente |
 | `GET` | `/api/projects/:id/audit` | admin+ | Auditoría |
 
 UI:
@@ -505,5 +537,11 @@ UI:
   tareas de proyecto los members no heredan el `autoApprove` global. Panel
   «Claims» en la UI (quién edita qué, TTL, liberar/pedir relevo/romper y
   auditoría reciente). Verificado con `npm run smoke:claims`.
-- **F2.3–F2.5 — ⏳ pendientes**: merge queue, manifiesto/perfiles y
+- **F2.3 Merge queue — ✅ implementado**: `merge.ts` (`MergeService`), tablas
+  `merge_requests`/`merge_approvals`, endpoints de MR/diff/aprobaciones/cola/cancel,
+  *four eyes*, lock por proyecto, checks por manifiesto/`FRAGUA_MERGE_CHECKS`,
+  merge `--no-ff` real a `main` con conflicto devuelto al worktree, limpieza de
+  worktree/rama/claims y auditoría `merge.*`; panel «Merges» y botón «Abrir
+  revisión» en la UI. Verificado con `npm run smoke:merge`.
+- **F2.4–F2.5 — ⏳ pendientes**: manifiesto/perfiles/dominios y
   sprint/GitHub.

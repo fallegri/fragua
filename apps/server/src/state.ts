@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import {
   ClaimService,
+  MergeService,
   homeDir,
   loadConfig,
   saveConfig,
@@ -26,6 +27,7 @@ export class AppState {
   team: TeamStore;
   userProviders: UserProviderStore;
   claims: ClaimService;
+  merges: MergeService;
   authSecret: string;
   runtime: RuntimeManager;
   tools: ToolDef[];
@@ -55,6 +57,37 @@ export class AppState {
       waitMs: envNum("CLAIM_WAIT_MS", 60_000),
       baseDelayMs: envNum("CLAIM_BASE_MS", 200),
       maxDelayMs: envNum("CLAIM_MAX_MS", 5_000),
+    });
+    // `FRAGUA_MERGE_CHECKS` (JSON array de comandos u objetos {name,cmd}) fuerza
+    // los checks; sin variable se leen de `fragua.project.json` o package.json.
+    let checksOverride: { name: string; cmd: string }[] | null = null;
+    const rawChecks = process.env.FRAGUA_MERGE_CHECKS ?? process.env.CODEAI_MERGE_CHECKS;
+    if (rawChecks !== undefined && rawChecks.trim()) {
+      try {
+        const parsed = JSON.parse(rawChecks) as unknown;
+        if (!Array.isArray(parsed)) throw new Error("debe ser una lista");
+        checksOverride = parsed.map((item, index) => {
+          if (typeof item === "string") {
+            if (!item.trim()) throw new Error(`checks[${index}] vacío`);
+            return { name: `check-${index + 1}`, cmd: item.trim() };
+          }
+          const obj = item as { name?: unknown; cmd?: unknown };
+          if (!obj || typeof obj.cmd !== "string" || !obj.cmd.trim()) {
+            throw new Error(`checks[${index}].cmd inválido`);
+          }
+          return {
+            name: typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : `check-${index + 1}`,
+            cmd: obj.cmd.trim(),
+          };
+        });
+      } catch (err) {
+        console.error(`[merge] FRAGUA_MERGE_CHECKS inválido: ${(err as Error).message}`);
+        checksOverride = [];
+      }
+    }
+    this.merges = new MergeService(this.team, this.sessions, {
+      ...(checksOverride !== null ? { checksOverride } : {}),
+      checkTimeoutMs: envNum("MERGE_CHECK_TIMEOUT_MS", 120_000),
     });
     this.authSecret = loadOrCreateSecret(path.join(homeDir(), "auth.key"));
     this.userProviders = new UserProviderStore(
