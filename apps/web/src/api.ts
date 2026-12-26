@@ -1,8 +1,10 @@
 import type {
   AgentEvent,
+  AuditEntry,
   AuthState,
   ChatAttachment,
   ChatMessage,
+  FileClaim,
   HardwareReport,
   Info,
   Invite,
@@ -112,6 +114,23 @@ export const api = {
     }),
   tasks: (projectId: string) =>
     json<{ tasks: Session[] }>(`/api/projects/${projectId}/tasks`),
+  claims: (projectId: string) =>
+    json<{ claims: FileClaim[] }>(`/api/projects/${projectId}/claims`),
+  releaseClaim: (projectId: string, pathKey: string, reason?: string) =>
+    json<{ ok: boolean; broken: boolean; claim: FileClaim }>(
+      `/api/projects/${projectId}/claims/${encodeURIComponent(pathKey)}/release`,
+      {
+        method: "POST",
+        body: JSON.stringify(reason ? { reason } : {}),
+      },
+    ),
+  requestClaim: (projectId: string, pathKey: string) =>
+    json<{ ok: boolean; holder: FileClaim }>(
+      `/api/projects/${projectId}/claims/${encodeURIComponent(pathKey)}/request`,
+      { method: "POST" },
+    ),
+  audit: (projectId: string, limit = 200) =>
+    json<{ entries: AuditEntry[] }>(`/api/projects/${projectId}/audit?limit=${limit}`),
   getSession: (id: string) =>
     json<{ session: Session; messages: ChatMessage[] }>(`/api/sessions/${id}`),
   patchSession: (id: string, patch: Partial<Pick<Session, "title" | "model" | "mode">>) =>

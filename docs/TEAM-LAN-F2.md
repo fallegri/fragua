@@ -489,5 +489,21 @@ UI:
   proyecto en sesiones, adjuntos, chat, runs y `/api/workspace?projectId|sessionId`;
   borrar tarea limpia worktree/rama/adjuntos; UI pasa el proyecto al crear sesión
   y muestra la rama. Verificado con `npm run smoke:projects`.
-- **F2.2–F2.5 — ⏳ pendientes**: claims/policy reales y jail, merge queue,
-  manifiesto/perfiles y sprint/GitHub.
+- **F2.2 Worktrees, claims y policy — ✅ implementado**: `policy.ts` aplica
+  `writeSet`/`readSet`/`denySet`/`tools` y `hotspots` en el agente (con `deny`
+  ganando siempre y traversal bloqueado); `write_file`/`edit_file` aceptan
+  `expectedHash` (concurrencia optimista); jail con `realpath` en
+  `tools/util.ts` y `tools/git.ts` (symlinks/junctions fuera del worktree
+  rechazados). `file_claims` y `audit_log` en `team.db`: claims exclusivos por
+  ruta normalizada y sesión, TTL 30 min configurable, heartbeat mientras el run
+  vive, backoff exponencial con jitter, petición de relevo, liberación por el
+  titular, *break-glass* de owner/admin con motivo obligatorio y auditoría;
+  borrar tarea o cancelar run libera claims. API: `GET/POST
+  /api/projects/:id/claims[/:key/release|request]` y `GET /api/projects/:id/audit`
+  (solo admin). `run_bash` queda fuera del scope por defecto y exige
+  owner/admin del servidor o del proyecto, con comando/salida auditados; en
+  tareas de proyecto los members no heredan el `autoApprove` global. Panel
+  «Claims» en la UI (quién edita qué, TTL, liberar/pedir relevo/romper y
+  auditoría reciente). Verificado con `npm run smoke:claims`.
+- **F2.3–F2.5 — ⏳ pendientes**: merge queue, manifiesto/perfiles y
+  sprint/GitHub.

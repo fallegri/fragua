@@ -76,6 +76,57 @@ export interface CreateInviteInput {
   ttlMs?: number;
 }
 
+export type ClaimMode = "exclusive" | "shared";
+
+/** Claim de escritura sobre una ruta normalizada (F2.2). */
+export interface FileClaim {
+  projectId: string;
+  pathKey: string;
+  ownerKind: "human" | "agent";
+  userId: string;
+  sessionId: string;
+  mode: ClaimMode;
+  reason: string | null;
+  acquired: string;
+  renewed: string;
+  expires: string;
+}
+
+export interface AcquireClaimInput {
+  projectId: string;
+  pathKey: string;
+  ownerKind?: "human" | "agent";
+  userId: string;
+  sessionId: string;
+  mode?: ClaimMode;
+  reason?: string | null;
+  ttlMs?: number;
+}
+
+export interface AuditEntry {
+  id: number;
+  at: string;
+  projectId: string | null;
+  userId: string | null;
+  sessionId: string | null;
+  action: string;
+  detail: string;
+}
+
+/**
+ * Normaliza una ruta de claim: minúsculas, `/`, sin `./` ni `/` inicial.
+ * En Windows es obligatorio para que `Src\Auth.ts` y `src/auth.ts` colisionen.
+ */
+export function normalizeClaimKey(p: string): string {
+  return p
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^\.\/+/, "")
+    .replace(/^\/+/, "")
+    .replace(/\/+/g, "/")
+    .toLowerCase();
+}
+
 function newId(prefix: string): string {
   return `${prefix}_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
 }
@@ -140,6 +191,33 @@ export class TeamStore {
         used_at    TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_invites_created ON invites(created);
+
+      CREATE TABLE IF NOT EXISTS file_claims (
+        project_id TEXT NOT NULL,
+        path_key   TEXT NOT NULL,
+        owner_kind TEXT NOT NULL DEFAULT 'human',
+        user_id    TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        mode       TEXT NOT NULL DEFAULT 'exclusive',
+        reason     TEXT,
+        acquired   TEXT NOT NULL,
+        renewed    TEXT NOT NULL,
+        expires    TEXT NOT NULL,
+        PRIMARY KEY (project_id, path_key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_claims_session ON file_claims(session_id);
+      CREATE INDEX IF NOT EXISTS idx_claims_project ON file_claims(project_id);
+
+      CREATE TABLE IF NOT EXISTS audit_log (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        at         TEXT NOT NULL,
+        project_id TEXT,
+        user_id    TEXT,
+        session_id TEXT,
+        action     TEXT NOT NULL,
+        detail     TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_audit_project ON audit_log(project_id, id);
     `);
 
     // Migración: DBs creadas antes de token_version.
@@ -475,6 +553,211 @@ export class TeamStore {
   revokeInvite(token: string): boolean {
     const result = this.db.prepare("DELETE FROM invites WHERE token = ?").run(token);
     return Number(result.changes) > 0;
+  }
+
+  // --- Claims de archivos (F2.2) -------------------------------------------
+
+  private deleteExpiredClaims(projectId?: string): void {
+    const now = new Date().toISOString();
+    if (projectId) {
+      this.db
+        .prepare("DELETE FROM file_claims WHERE project_id = ? AND expires <= ?")
+        .run(projectId, now);
+    } else {
+      this.db.prepare("DELETE FROM file_claims WHERE expires <= ?").run(now);
+    }
+  }
+
+  /**
+   * Intenta adquirir (o renovar si ya es del mismo dueño) un claim de archivo.
+   * Si está ocupado por otra tarea devuelve el titular para el backoff/aviso.
+   */
+  tryAcquireClaim(
+    input: AcquireClaimInput,
+  ): { ok: true; claim: FileClaim } | { ok: false; holder: FileClaim } {
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const expires = new Date(now.getTime() + (input.ttlMs ?? 30 * 60_000)).toISOString();
+    const key = normalizeClaimKey(input.pathKey);
+    this.db
+      .prepare("DELETE FROM file_claims WHERE project_id = ? AND path_key = ? AND expires <= ?")
+      .run(input.projectId, key, nowIso);
+
+    const existing = this.db
+      .prepare(
+        `SELECT project_id AS projectId, path_key AS pathKey, owner_kind AS ownerKind,
+                user_id AS userId, session_id AS sessionId, mode, reason,
+                acquired, renewed, expires
+           FROM file_claims WHERE project_id = ? AND path_key = ?`,
+      )
+      .get(input.projectId, key) as FileClaim | undefined;
+
+    if (existing) {
+      if (existing.sessionId === input.sessionId) {
+        const reason = input.reason ?? existing.reason;
+        this.db
+          .prepare(
+            `UPDATE file_claims
+                SET renewed = ?, expires = ?, mode = ?, reason = ?
+              WHERE project_id = ? AND path_key = ? AND session_id = ?`,
+          )
+          .run(
+            nowIso,
+            expires,
+            input.mode ?? existing.mode,
+            reason,
+            input.projectId,
+            key,
+            input.sessionId,
+          );
+        return {
+          ok: true,
+          claim: { ...existing, renewed: nowIso, expires, mode: input.mode ?? existing.mode, reason },
+        };
+      }
+      return { ok: false, holder: existing };
+    }
+
+    const claim: FileClaim = {
+      projectId: input.projectId,
+      pathKey: key,
+      ownerKind: input.ownerKind ?? "human",
+      userId: input.userId,
+      sessionId: input.sessionId,
+      mode: input.mode ?? "exclusive",
+      reason: input.reason ?? null,
+      acquired: nowIso,
+      renewed: nowIso,
+      expires,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO file_claims (
+           project_id, path_key, owner_kind, user_id, session_id, mode, reason,
+           acquired, renewed, expires
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        claim.projectId,
+        claim.pathKey,
+        claim.ownerKind,
+        claim.userId,
+        claim.sessionId,
+        claim.mode,
+        claim.reason,
+        claim.acquired,
+        claim.renewed,
+        claim.expires,
+      );
+    return { ok: true, claim };
+  }
+
+  getClaim(projectId: string, pathKey: string): FileClaim | undefined {
+    this.deleteExpiredClaims(projectId);
+    return this.db
+      .prepare(
+        `SELECT project_id AS projectId, path_key AS pathKey, owner_kind AS ownerKind,
+                user_id AS userId, session_id AS sessionId, mode, reason,
+                acquired, renewed, expires
+           FROM file_claims WHERE project_id = ? AND path_key = ?`,
+      )
+      .get(projectId, normalizeClaimKey(pathKey)) as FileClaim | undefined;
+  }
+
+  listClaims(projectId: string): FileClaim[] {
+    this.deleteExpiredClaims(projectId);
+    return this.db
+      .prepare(
+        `SELECT project_id AS projectId, path_key AS pathKey, owner_kind AS ownerKind,
+                user_id AS userId, session_id AS sessionId, mode, reason,
+                acquired, renewed, expires
+           FROM file_claims WHERE project_id = ? ORDER BY path_key`,
+      )
+      .all(projectId) as unknown as FileClaim[];
+  }
+
+  /** Renueva los claims vivos de una sesión (heartbeat del run). */
+  renewClaimsForSession(sessionId: string, ttlMs = 30 * 60_000): number {
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+    const expires = new Date(now + ttlMs).toISOString();
+    const result = this.db
+      .prepare(
+        "UPDATE file_claims SET renewed = ?, expires = ? WHERE session_id = ? AND expires > ?",
+      )
+      .run(nowIso, expires, sessionId, nowIso);
+    return Number(result.changes);
+  }
+
+  releaseClaim(projectId: string, pathKey: string, sessionId: string): boolean {
+    const result = this.db
+      .prepare(
+        "DELETE FROM file_claims WHERE project_id = ? AND path_key = ? AND session_id = ?",
+      )
+      .run(projectId, normalizeClaimKey(pathKey), sessionId);
+    return Number(result.changes) > 0;
+  }
+
+  releaseClaimsForSession(sessionId: string): number {
+    const result = this.db
+      .prepare("DELETE FROM file_claims WHERE session_id = ?")
+      .run(sessionId);
+    return Number(result.changes);
+  }
+
+  /** Break-glass: elimina un claim aunque sea de otro titular (con auditoría aparte). */
+  breakClaim(projectId: string, pathKey: string): FileClaim | undefined {
+    const holder = this.getClaim(projectId, pathKey);
+    if (!holder) return undefined;
+    this.db
+      .prepare("DELETE FROM file_claims WHERE project_id = ? AND path_key = ?")
+      .run(projectId, holder.pathKey);
+    return holder;
+  }
+
+  // --- Auditoría -----------------------------------------------------------
+
+  audit(input: {
+    projectId?: string | null;
+    userId?: string | null;
+    sessionId?: string | null;
+    action: string;
+    detail: unknown;
+  }): void {
+    const detail =
+      typeof input.detail === "string" ? input.detail : JSON.stringify(input.detail ?? {});
+    this.db
+      .prepare(
+        "INSERT INTO audit_log (at, project_id, user_id, session_id, action, detail) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        new Date().toISOString(),
+        input.projectId ?? null,
+        input.userId ?? null,
+        input.sessionId ?? null,
+        input.action,
+        detail,
+      );
+  }
+
+  listAudit(projectId: string | null, limit = 200): AuditEntry[] {
+    const capped = Math.min(1000, Math.max(1, limit));
+    if (projectId) {
+      return this.db
+        .prepare(
+          `SELECT id, at, project_id AS projectId, user_id AS userId,
+                  session_id AS sessionId, action, detail
+             FROM audit_log WHERE project_id = ? ORDER BY id DESC LIMIT ?`,
+        )
+        .all(projectId, capped) as unknown as AuditEntry[];
+    }
+    return this.db
+      .prepare(
+        `SELECT id, at, project_id AS projectId, user_id AS userId,
+                session_id AS sessionId, action, detail
+           FROM audit_log ORDER BY id DESC LIMIT ?`,
+      )
+      .all(capped) as unknown as AuditEntry[];
   }
 
   close(): void {

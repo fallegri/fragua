@@ -1,7 +1,7 @@
 import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { ToolDef } from "../types.js";
-import { optBool, optNum, optStr, resolveInside, str } from "./util.js";
+import { hashText, optBool, optNum, optStr, resolveInside, str } from "./util.js";
 
 const MAX_READ_BYTES = 2 * 1024 * 1024;
 
@@ -35,7 +35,10 @@ export const readFileTool: ToolDef = {
     const slice = lines.slice(offset - 1, offset - 1 + limit);
     const body = slice.map((l, i) => `${offset + i}\t${l}`).join("\n");
     const header = `# ${rel} — líneas ${offset}-${offset + slice.length - 1} de ${lines.length}\n`;
-    return { content: header + body };
+    return {
+      content: header + body,
+      data: { path: rel, hash: hashText(text) },
+    };
   },
 };
 
@@ -49,6 +52,10 @@ export const writeFileTool: ToolDef = {
     properties: {
       path: { type: "string", description: "Ruta relativa al workspace" },
       content: { type: "string", description: "Contenido completo del archivo" },
+      expectedHash: {
+        type: "string",
+        description: "Hash devuelto por read_file; si el archivo cambió, falla",
+      },
     },
     required: ["path", "content"],
     additionalProperties: false,
@@ -58,12 +65,32 @@ export const writeFileTool: ToolDef = {
     const rel = str(args, "path");
     const content = args.content;
     if (typeof content !== "string") throw new Error('Falta el argumento "content"');
+    const expected =
+      typeof args.expectedHash === "string" && args.expectedHash ? args.expectedHash : undefined;
     const file = resolveInside(ctx.workspace, rel);
+    const existing = await readFile(file, "utf8").catch((err: NodeJS.ErrnoException) => {
+      if (err.code === "ENOENT") return null;
+      throw err;
+    });
+    if (expected !== undefined) {
+      const actual = existing === null ? null : hashText(existing);
+      if (actual !== expected) {
+        throw new Error(
+          `El archivo ${rel} cambió desde que lo leíste ` +
+            `(esperado ${expected}, actual ${actual ?? "no existe"}). Vuelve a leerlo antes de escribir.`,
+        );
+      }
+    }
     await mkdir(path.dirname(file), { recursive: true });
     await writeFile(file, content, "utf8");
     return {
       content: `Escrito ${rel} (${Buffer.byteLength(content)} bytes)`,
-      data: { path: rel, bytes: Buffer.byteLength(content), after: content },
+      data: {
+        path: rel,
+        bytes: Buffer.byteLength(content),
+        after: content,
+        hash: hashText(content),
+      },
     };
   },
 };
@@ -80,6 +107,10 @@ export const editFileTool: ToolDef = {
       old_string: { type: "string", description: "Texto exacto a reemplazar" },
       new_string: { type: "string", description: "Texto de reemplazo" },
       replace_all: { type: "boolean", description: "Reemplazar todas las apariciones" },
+      expectedHash: {
+        type: "string",
+        description: "Hash devuelto por read_file; si el archivo cambió, falla",
+      },
     },
     required: ["path", "old_string", "new_string"],
     additionalProperties: false,
@@ -93,8 +124,16 @@ export const editFileTool: ToolDef = {
       throw new Error('"old_string" no puede estar vacío');
     }
     if (typeof newString !== "string") throw new Error('Falta "new_string"');
+    const expected =
+      typeof args.expectedHash === "string" && args.expectedHash ? args.expectedHash : undefined;
     const file = resolveInside(ctx.workspace, rel);
     const before = await readFile(file, "utf8");
+    if (expected !== undefined && hashText(before) !== expected) {
+      throw new Error(
+        `El archivo ${rel} cambió desde que lo leíste ` +
+          `(esperado ${expected}, actual ${hashText(before)}). Vuelve a leerlo antes de editar.`,
+      );
+    }
     const count = countOccurrences(before, oldString);
     if (count === 0) {
       throw new Error(
@@ -112,7 +151,7 @@ export const editFileTool: ToolDef = {
     await writeFile(file, after, "utf8");
     return {
       content: `Editado ${rel} (${count} reemplazo${count === 1 ? "" : "s"})`,
-      data: { path: rel, before, after },
+      data: { path: rel, before, after, hash: hashText(after) },
     };
   },
 };

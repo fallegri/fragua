@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, streamChat } from "./api.js";
 import { AuthScreen } from "./components/AuthScreen.js";
 import { Chat } from "./components/Chat.js";
+import { ClaimsPanel } from "./components/ClaimsPanel.js";
 import { MembersPanel } from "./components/MembersPanel.js";
 import { ModelsPanel } from "./components/ModelsPanel.js";
 import { MyAIPanel } from "./components/MyAIPanel.js";
@@ -61,6 +62,7 @@ export default function App() {
   const [project, setProject] = useState<Project | null>(null);
   const [members, setMembers] = useState<ProjectMember[]>([]);
   const [showMembers, setShowMembers] = useState(false);
+  const [showClaims, setShowClaims] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -592,12 +594,21 @@ export default function App() {
                   + Proyecto
                 </button>
                 {project && (
-                  <button
-                    className="btn small ghost"
-                    onClick={() => setShowMembers(true)}
-                  >
-                    Miembros
-                  </button>
+                  <>
+                    <button
+                      className="btn small ghost"
+                      onClick={() => setShowMembers(true)}
+                    >
+                      Miembros
+                    </button>
+                    <button
+                      className="btn small ghost"
+                      onClick={() => setShowClaims(true)}
+                      title="Quién edita qué: claims activos y TTL"
+                    >
+                      Claims
+                    </button>
+                  </>
                 )}
                 <button
                   className="btn small ghost"
@@ -836,15 +847,27 @@ export default function App() {
       />
 
       {project && (
-        <MembersPanel
-          open={showMembers}
-          projectName={project.name}
-          role={project.role ?? null}
-          members={members}
-          onClose={() => setShowMembers(false)}
-          onAdd={addMember}
-          serverRole={serverRole} onRemove={removeMember}
-        />
+        <>
+          <MembersPanel
+            open={showMembers}
+            projectName={project.name}
+            role={project.role ?? null}
+            members={members}
+            onClose={() => setShowMembers(false)}
+            onAdd={addMember}
+            serverRole={serverRole} onRemove={removeMember}
+          />
+          <ClaimsPanel
+            open={showClaims}
+            projectId={project.id}
+            projectName={project.name}
+            role={project.role ?? null}
+            serverRole={serverRole}
+            members={members}
+            currentUserId={auth.user?.id ?? null}
+            onClose={() => setShowClaims(false)}
+          />
+        </>
       )}
 
       <MyAIPanel

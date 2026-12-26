@@ -196,7 +196,7 @@ try {
     headers: { "content-type": "application/json", cookie: alice.cookie },
     body: JSON.stringify({
       title: "Tarea A",
-      scope: { write: ["src/**"], read: ["**"], deny: [".env"], tools: ["read_file", "write_file"] },
+      scope: { write: ["src/**", "out.txt"], read: ["**"], deny: [".env"], tools: ["read_file", "write_file"] },
     }),
   });
   const taskJson = await json(taskRes);

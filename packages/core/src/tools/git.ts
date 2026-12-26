@@ -1,7 +1,7 @@
 // @ts-nocheck
 import { execFile } from "node:child_process";
-import path from "node:path";
 import type { ToolDef } from "../types.js";
+import { resolveInside } from "./util.js";
 
 const gitCmd = process.platform === "win32" ? "git.cmd" : "git";
 
@@ -73,7 +73,7 @@ export const gitStatusTool: ToolDef = {
   title: (a) => `git status ${a.path ?? "."}`,
   async run(args, ctx) {
     const rel = args.path ?? ".";
-    const dir = ctx.workspace === "" ? ctx.workspace : path.resolve(ctx.workspace, rel);
+    const dir = ctx.workspace === "" ? ctx.workspace : resolveInside(ctx.workspace, rel);
     const output = await git(["status", "--porcelain"], dir);
     const { modified, untracked, staged, deleted } = parseStatusLines(output);
     let body: string = "";
@@ -110,7 +110,7 @@ export const gitLogTool: ToolDef = {
   title: (a) => `git log -${String(a.n ?? 10)}`,
   async run(args, ctx) {
     const rel = args.path ?? ".";
-    const dir = ctx.workspace === "" ? ctx.workspace : path.resolve(ctx.workspace, rel);
+    const dir = ctx.workspace === "" ? ctx.workspace : resolveInside(ctx.workspace, rel);
     const n = Number(args.n ?? 10);
     const output = await git(["log", "--color=never", "--format=%h %s (%an, %ad)", "-n", String(n)], dir);
     const lines: string[] = [];
@@ -143,7 +143,7 @@ export const gitDiffTool: ToolDef = {
   title: (a) => `git diff`,
   async run(args, ctx) {
     const rel = args.path ?? ".";
-    const dir = ctx.workspace === "" ? ctx.workspace : path.resolve(ctx.workspace, rel);
+    const dir = ctx.workspace === "" ? ctx.workspace : resolveInside(ctx.workspace, rel);
     const output = await git(["diff", "--color=never"], dir);
     return { content: output || "Sin cambios" };
   },
@@ -164,7 +164,7 @@ export const gitBranchTool: ToolDef = {
   title: (a) => `git branch`,
   async run(args, ctx) {
     const rel = args.path ?? ".";
-    const dir = ctx.workspace === "" ? ctx.workspace : path.resolve(ctx.workspace, rel);
+    const dir = ctx.workspace === "" ? ctx.workspace : resolveInside(ctx.workspace, rel);
     const output = await git(["branch", "--color=never"], dir);
     const current: string[] = [];
     const all: string[] = [];

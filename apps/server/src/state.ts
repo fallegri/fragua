@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import {
+  ClaimService,
   homeDir,
   loadConfig,
   saveConfig,
@@ -24,6 +25,7 @@ export class AppState {
   sessions: SessionStore;
   team: TeamStore;
   userProviders: UserProviderStore;
+  claims: ClaimService;
   authSecret: string;
   runtime: RuntimeManager;
   tools: ToolDef[];
@@ -43,6 +45,17 @@ export class AppState {
     this.registry = buildRegistry(this.config);
     this.sessions = new SessionStore(path.join(homeDir(), "sessions.db"));
     this.team = new TeamStore(path.join(homeDir(), "team.db"));
+    const envNum = (name: string, fallback: number) => {
+      const raw = process.env[`FRAGUA_${name}`] ?? process.env[`CODEAI_${name}`];
+      const n = Number(raw);
+      return Number.isFinite(n) && n > 0 ? n : fallback;
+    };
+    this.claims = new ClaimService(this.team, {
+      ttlMs: envNum("CLAIM_TTL_MS", 30 * 60_000),
+      waitMs: envNum("CLAIM_WAIT_MS", 60_000),
+      baseDelayMs: envNum("CLAIM_BASE_MS", 200),
+      maxDelayMs: envNum("CLAIM_MAX_MS", 5_000),
+    });
     this.authSecret = loadOrCreateSecret(path.join(homeDir(), "auth.key"));
     this.userProviders = new UserProviderStore(
       path.join(homeDir(), "team.db"),

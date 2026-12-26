@@ -218,6 +218,31 @@ export interface AuthState {
   bootstrap: boolean;
 }
 
+// --- Claims y auditoría (F2.2) ---------------------------------------------
+
+export interface FileClaim {
+  projectId: string;
+  pathKey: string;
+  ownerKind: "human" | "agent";
+  userId: string;
+  sessionId: string;
+  mode: "exclusive" | "shared";
+  reason: string | null;
+  acquired: string;
+  renewed: string;
+  expires: string;
+}
+
+export interface AuditEntry {
+  id: number;
+  at: string;
+  projectId: string | null;
+  userId: string | null;
+  sessionId: string | null;
+  action: string;
+  detail: string;
+}
+
 // --- Mi IA (F3) ------------------------------------------------------------
 
 export type UserProviderKind = "openai" | "anthropic";

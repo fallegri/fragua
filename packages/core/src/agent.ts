@@ -1,5 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { decide } from "./permissions.js";
+import {
+  checkRead,
+  checkTool,
+  checkWrite,
+  emptyScope,
+  isHotspot,
+  normalizeRelPath,
+  type Scope,
+} from "./policy.js";
 import { truncate } from "./tools/util.js";
 import type {
   AgentEvent,
@@ -13,6 +22,16 @@ import type {
   Usage,
 } from "./types.js";
 
+export interface AgentClaimsGate {
+  acquire(input: {
+    projectId: string;
+    sessionId: string;
+    actorId: string;
+    pathKey: string;
+    reason?: string | null;
+  }): Promise<unknown>;
+}
+
 export interface AgentContext {
   workspace: string;
   mode: Mode;
@@ -20,6 +39,17 @@ export interface AgentContext {
   signal: AbortSignal;
   onEvent(event: AgentEvent): void;
   approve(request: ApprovalRequest): Promise<boolean>;
+  /** Alcance de la tarea (F2.2). Si existe, se aplica a cada tool. */
+  scope?: Scope;
+  projectId?: string;
+  sessionId?: string;
+  actorId?: string;
+  claims?: AgentClaimsGate;
+  audit?: (action: string, detail: Record<string, unknown>) => void;
+  /** Herramientas que siempre piden aprobación aunque `autoApprove` esté activo. */
+  requireApprovalFor?: string[];
+  /** `run_bash` solo para owner/admin del servidor o del proyecto (F2.2). */
+  isOwnerOrAdmin?: boolean;
 }
 
 export interface RunOptions {
@@ -99,7 +129,73 @@ export async function runAgent(opts: RunOptions): Promise<string> {
         continue;
       }
 
-      const decision = decide(ctx.mode, tool, ctx.autoApprove);
+      const denyTool = (content: string) => {
+        results.push({ id: call.id, name: call.name, content, isError: true });
+        ctx.onEvent({ type: "tool_end", call, content, isError: true });
+      };
+
+      // Alcance de la tarea: herramientas, readSet/denySet y writeSet.
+      const scope = ctx.scope;
+      const rawPath = typeof call.args?.path === "string" ? call.args.path : undefined;
+      if (scope) {
+        if (checkTool(scope, tool.name) === "deny") {
+          const content = `Denegado por el alcance de la tarea: la herramienta "${tool.name}" no está habilitada.`;
+          ctx.audit?.("policy.deny", {
+            tool: tool.name,
+            path: rawPath,
+            reason: "tool",
+          });
+          denyTool(content);
+          continue;
+        }
+        if (rawPath !== undefined) {
+          const normalized = normalizeRelPath(rawPath);
+          const isWrite = tool.name === "write_file" || tool.name === "edit_file";
+          if (isWrite && checkWrite(scope, normalized) === "deny") {
+            const content =
+              `Denegado por el alcance de la tarea: «${rawPath}» está fuera del writeSet ` +
+              `o en denySet. Elige una ruta permitida.`;
+            ctx.audit?.("policy.deny", {
+              tool: tool.name,
+              path: normalized,
+              reason: "writeSet",
+            });
+            denyTool(content);
+            continue;
+          }
+          const readsPath =
+            tool.name === "read_file" ||
+            tool.name === "list_dir" ||
+            tool.name === "glob" ||
+            tool.name === "grep";
+          if (!isWrite && readsPath && checkRead(scope, normalized) === "deny") {
+            const content =
+              `Denegado por el alcance de la tarea: «${rawPath}» está fuera del readSet ` +
+              `o en denySet.`;
+            ctx.audit?.("policy.deny", {
+              tool: tool.name,
+              path: normalized,
+              reason: "readSet",
+            });
+            denyTool(content);
+            continue;
+          }
+        }
+      }
+
+      // `run_bash` no se delega a un developer/member: exige owner/admin.
+      if (tool.name === "run_bash" && ctx.isOwnerOrAdmin === false) {
+        const content =
+          "Denegado: run_bash requiere autorización de un owner/admin del proyecto.";
+        ctx.audit?.("policy.deny", { tool: tool.name, reason: "run_bash_owner_only" });
+        denyTool(content);
+        continue;
+      }
+
+      let decision = decide(ctx.mode, tool, ctx.autoApprove);
+      if (decision !== "deny" && ctx.requireApprovalFor?.includes(tool.name)) {
+        decision = "ask";
+      }
       if (decision === "deny") {
         const content =
           "Denegado: el modo plan es de solo lectura. Cambia a modo build para modificar archivos.";
@@ -125,6 +221,36 @@ export async function runAgent(opts: RunOptions): Promise<string> {
         }
       }
 
+      // Claim exclusivo antes de escribir en una tarea de proyecto.
+      const isWriteTool = tool.name === "write_file" || tool.name === "edit_file";
+      if (
+        isWriteTool &&
+        rawPath !== undefined &&
+        ctx.claims &&
+        ctx.projectId &&
+        ctx.sessionId &&
+        ctx.actorId
+      ) {
+        const normalized = normalizeRelPath(rawPath);
+        const reason = isHotspot(scope ?? emptyScope(), normalized) ? "hotspot" : "write";
+        try {
+          await ctx.claims.acquire({
+            projectId: ctx.projectId,
+            sessionId: ctx.sessionId,
+            actorId: ctx.actorId,
+            pathKey: normalized,
+            reason,
+          });
+          ctx.audit?.("claim.acquire", { pathKey: normalized, reason, tool: tool.name });
+        } catch (err) {
+          const message = (err as Error).message;
+          const content = `No se pudo reservar «${normalized}»: ${message}`;
+          ctx.audit?.("claim.busy", { pathKey: normalized, error: message });
+          denyTool(content);
+          continue;
+        }
+      }
+
       ctx.onEvent({ type: "tool_start", call, title: safeTitle(tool, call) });
       let outcome: { content: string; isError?: boolean; data?: unknown };
       try {
@@ -134,6 +260,17 @@ export async function runAgent(opts: RunOptions): Promise<string> {
         });
       } catch (err) {
         outcome = { content: `Error: ${(err as Error).message}`, isError: true };
+      }
+
+      if (tool.name === "run_bash") {
+        const data = (outcome.data ?? {}) as { code?: number | null };
+        ctx.audit?.("tool.run_bash", {
+          command: typeof call.args.command === "string" ? call.args.command : "",
+          cwd: ctx.workspace,
+          exitCode: data.code ?? null,
+          isError: outcome.isError === true,
+          output: truncate(outcome.content, 2000),
+        });
       }
 
       ctx.onEvent({

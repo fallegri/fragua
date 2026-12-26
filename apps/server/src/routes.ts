@@ -19,9 +19,12 @@ import {
   SESSION_COOKIE,
   SESSION_TTL_MS,
   imageMime,
+  normalizeClaimKey,
+  parseScopeJson,
   type Mode,
   type Project,
   type ProjectRole,
+  type Scope,
   type ServerRole,
   type Session,
   type Invite,
@@ -53,6 +56,12 @@ export function createApp(state: AppState) {
     max: 10,
     blockMs: 15 * 60_000,
   });
+  const claimHeartbeatMs = (() => {
+    const raw =
+      process.env.FRAGUA_CLAIM_HEARTBEAT_MS ?? process.env.CODEAI_CLAIM_HEARTBEAT_MS;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? Math.max(100, n) : 60_000;
+  })();
 
   // CORS: el mismo origen no necesita cabecera; para orígenes cruzados solo
   // permitimos localhost y rangos privados de LAN, más los de FRAGUA_CORS_ORIGINS.
@@ -166,6 +175,46 @@ export function createApp(state: AppState) {
     return undefined;
   }
 
+  /** Acceso a un proyecto: miembro obligatorio (no miembro = 403). */
+  function projectAccess(
+    c: Context<Env>,
+    projectId: string,
+  ):
+    | { project: Project; user: TeamUser; membership: { projectId: string; userId: string; role: ProjectRole } }
+    | { status: 401 | 403 | 404; error: string } {
+    const project = state.team.getProject(projectId);
+    if (!project) return { status: 404, error: "proyecto no encontrado" };
+    const user = c.get("user");
+    if (!user) return { status: 401, error: "no autenticado" };
+    const membership = state.team.getMembership(project.id, user.id);
+    if (!membership) return { status: 403, error: "sin acceso al proyecto" };
+    return { project, user, membership };
+  }
+
+  function isProjectAdmin(access: {
+    user: TeamUser;
+    membership: { role: ProjectRole };
+  }): boolean {
+    return (
+      access.membership.role === "owner" ||
+      access.membership.role === "admin" ||
+      access.user.serverRole === "owner" ||
+      access.user.serverRole === "admin"
+    );
+  }
+
+  /** `:key` puede venir codificada (`src%2Fauth.ts`) o ya decodificada. */
+  function claimKeyParam(c: Context<Env>): string {
+    const raw = c.req.param("key") ?? "";
+    let decoded = raw;
+    try {
+      decoded = decodeURIComponent(raw);
+    } catch {
+      // se usa tal cual
+    }
+    return normalizeClaimKey(decoded);
+  }
+
   /** Directorio real donde trabaja una sesión: su worktree, su proyecto o el global. */
   function sessionWorkspace(session: Session): string {
     if (session.worktreePath) return session.worktreePath;
@@ -189,6 +238,54 @@ export function createApp(state: AppState) {
       tools: list(raw.tools),
       hotspots: list(raw.hotspots),
     });
+  }
+
+  /**
+   * Alcance por defecto de una tarea de proyecto: todo salvo secretos y
+   * metadatos de Fragua; `run_bash` no viene habilitado (F2.2).
+   */
+  function defaultTaskScope(): Scope {
+    return {
+      write: ["**"],
+      read: [],
+      deny: [".env", ".env.*", ".git/**", ".fragua/**"],
+      tools: state.tools.map((t) => t.name).filter((name) => name !== "run_bash"),
+      hotspots: [],
+    };
+  }
+
+  /** Alcance efectivo de una sesión; las sesiones sueltas legadas no tienen. */
+  function scopeForSession(session: Session): Scope | undefined {
+    const parsed = parseScopeJson(session.scopeJson);
+    if (parsed) return parsed;
+    return session.projectId ? defaultTaskScope() : undefined;
+  }
+
+  /**
+   * Owner/admin del servidor o del proyecto (bootstrap local sin cuentas =
+   * dueño de la máquina). Gobierna `run_bash` y el auto-approve de miembros.
+   */
+  function isOwnerOrAdminFor(session: Session, user: TeamUser | undefined): boolean {
+    if (!user) return true;
+    if (user.serverRole === "owner" || user.serverRole === "admin") return true;
+    if (!session.projectId) return false;
+    const membership = state.team.getMembership(session.projectId, user.id);
+    return membership?.role === "owner" || membership?.role === "admin";
+  }
+
+  /** Libera los claims vivos de una sesión y lo audita si había alguno. */
+  function releaseSessionClaims(session: Session, reason: string): number {
+    const count = state.team.releaseClaimsForSession(session.id);
+    if (count > 0) {
+      state.team.audit({
+        projectId: session.projectId ?? null,
+        userId: session.ownerId,
+        sessionId: session.id,
+        action: "claim.release",
+        detail: { reason, count },
+      });
+    }
+    return count;
   }
 
   /**
@@ -245,7 +342,9 @@ export function createApp(state: AppState) {
         baseBranch,
         actorId: user.id,
         actorKind: "human",
-        scopeJson: input.scopeJson ?? null,
+        scopeJson: project
+          ? (input.scopeJson ?? JSON.stringify(defaultTaskScope()))
+          : null,
         status: "open",
       });
     } catch (err) {
@@ -260,8 +359,9 @@ export function createApp(state: AppState) {
     }
   }
 
-  /** Limpia el worktree (si es tarea de proyecto) y los adjuntos de una sesión. */
+  /** Limpia worktree/rama, claims y adjuntos de una sesión. */
   function cleanupSessionArtifacts(session: Session): void {
+    releaseSessionClaims(session, "session_delete");
     const workspace = sessionWorkspace(session);
     void fsp
       .rm(path.join(workspace, ".fragua", "uploads", session.id), {
@@ -727,6 +827,90 @@ export function createApp(state: AppState) {
     } catch (err) {
       return c.json({ error: (err as Error).message }, 500);
     }
+  });
+
+  // --- Claims de archivo y auditoría del proyecto (F2.2) -------------------
+
+  app.get("/api/projects/:id/claims", (c) => {
+    const access = projectAccess(c, c.req.param("id"));
+    if ("status" in access) return c.json({ error: access.error }, access.status);
+    return c.json({ claims: state.team.listClaims(access.project.id) });
+  });
+
+  app.post("/api/projects/:id/claims/:key/release", async (c) => {
+    const access = projectAccess(c, c.req.param("id"));
+    if ("status" in access) return c.json({ error: access.error }, access.status);
+    const projectId = access.project.id;
+    const key = claimKeyParam(c);
+    const claim = state.team.getClaim(projectId, key);
+    if (!claim) return c.json({ error: "claim no encontrado o caducado" }, 404);
+    const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
+    const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+    const holder = state.sessions.get(claim.sessionId);
+    const isHolder = holder?.ownerId === access.user.id;
+    if (!isHolder && !isProjectAdmin(access)) {
+      return c.json({ error: "solo el titular o un admin pueden liberar el claim" }, 403);
+    }
+    if (!isHolder) {
+      if (!reason) {
+        return c.json({ error: "motivo obligatorio para romper un claim (break-glass)" }, 400);
+      }
+      state.team.breakClaim(projectId, key);
+      state.team.audit({
+        projectId,
+        userId: access.user.id,
+        sessionId: claim.sessionId,
+        action: "claim.break",
+        detail: {
+          pathKey: claim.pathKey,
+          holderUserId: claim.userId,
+          holderSessionId: claim.sessionId,
+          reason,
+        },
+      });
+      return c.json({ ok: true, broken: true, claim });
+    }
+    state.team.releaseClaim(projectId, key, claim.sessionId);
+    state.team.audit({
+      projectId,
+      userId: access.user.id,
+      sessionId: claim.sessionId,
+      action: "claim.release",
+      detail: { pathKey: claim.pathKey, reason: reason || "titular" },
+    });
+    return c.json({ ok: true, broken: false, claim });
+  });
+
+  app.post("/api/projects/:id/claims/:key/request", (c) => {
+    const access = projectAccess(c, c.req.param("id"));
+    if ("status" in access) return c.json({ error: access.error }, access.status);
+    const projectId = access.project.id;
+    const key = claimKeyParam(c);
+    const claim = state.team.getClaim(projectId, key);
+    if (!claim) return c.json({ error: "claim no encontrado o caducado" }, 404);
+    state.team.audit({
+      projectId,
+      userId: access.user.id,
+      sessionId: claim.sessionId,
+      action: "claim.request",
+      detail: {
+        pathKey: claim.pathKey,
+        holderUserId: claim.userId,
+        holderSessionId: claim.sessionId,
+      },
+    });
+    return c.json({ ok: true, holder: claim });
+  });
+
+  app.get("/api/projects/:id/audit", (c) => {
+    const access = projectAccess(c, c.req.param("id"));
+    if ("status" in access) return c.json({ error: access.error }, access.status);
+    if (!isProjectAdmin(access)) {
+      return c.json({ error: "solo un admin puede ver la auditoría" }, 403);
+    }
+    const limitRaw = Number(c.req.query("limit") ?? 200);
+    const limit = Number.isFinite(limitRaw) ? limitRaw : 200;
+    return c.json({ entries: state.team.listAudit(access.project.id, limit) });
   });
 
   app.get("/api/info", (c) =>
@@ -1255,7 +1439,40 @@ export function createApp(state: AppState) {
     state.runs.set(run.id, run);
     const base = messages.length;
 
+    const user = c.get("user");
+    const privileged = isOwnerOrAdminFor(session, user);
+    const scope = scopeForSession(session);
+    const actorId = session.actorId ?? session.ownerId ?? user?.id ?? null;
+    // En tareas de proyecto, un member no hereda el autoApprove global.
+    const autoApprove =
+      state.config.autoApprove && (!session.projectId || privileged);
+    const claimsGate =
+      session.projectId && actorId
+        ? {
+            acquire: (input: {
+              projectId: string;
+              sessionId: string;
+              actorId: string;
+              pathKey: string;
+              reason?: string | null;
+            }) =>
+              state.claims.acquire({
+                projectId: input.projectId,
+                sessionId: input.sessionId,
+                userId: input.actorId,
+                ownerKind: session.actorKind ?? "human",
+                pathKey: input.pathKey,
+                reason: input.reason ?? null,
+              }),
+          }
+        : undefined;
+
     void (async () => {
+      const heartbeat = session.projectId
+        ? setInterval(() => {
+            state.team.renewClaimsForSession(session.id, state.claims.ttlMs);
+          }, claimHeartbeatMs)
+        : undefined;
       try {
         await runAgent({
           provider: resolved.provider,
@@ -1271,15 +1488,31 @@ export function createApp(state: AppState) {
           ctx: {
             workspace,
             mode,
-            autoApprove: state.config.autoApprove,
+            autoApprove,
             signal: run.ac.signal,
             onEvent: (event) => run.emit(event),
             approve: (req) => run.waitApproval(req.approvalId),
+            isOwnerOrAdmin: privileged,
+            audit: (action, detail) =>
+              state.team.audit({
+                projectId: session.projectId ?? null,
+                userId: user?.id ?? session.ownerId,
+                sessionId: session.id,
+                action,
+                detail,
+              }),
+            ...(scope ? { scope } : {}),
+            ...(session.projectId ? { projectId: session.projectId } : {}),
+            sessionId: session.id,
+            ...(actorId ? { actorId } : {}),
+            ...(claimsGate ? { claims: claimsGate } : {}),
           },
         });
       } catch (err) {
         run.emit({ type: "error", message: (err as Error).message });
       } finally {
+        if (heartbeat) clearInterval(heartbeat);
+        if (run.ac.signal.aborted) releaseSessionClaims(session, "run_cancel");
         for (const message of run.messages.slice(base)) {
           state.sessions.append(session.id, message);
         }
@@ -1322,6 +1555,8 @@ export function createApp(state: AppState) {
       return c.json({ error: "run no encontrado" }, 404);
     }
     run.cancel();
+    const session = state.sessions.get(run.sessionId);
+    if (session) releaseSessionClaims(session, "run_cancel");
     return c.json({ ok: true });
   });
 
