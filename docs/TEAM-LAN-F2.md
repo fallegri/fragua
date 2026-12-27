@@ -69,6 +69,12 @@ ALTER TABLE users ADD COLUMN server_role TEXT NOT NULL DEFAULT 'member';
 ALTER TABLE projects ADD COLUMN workspace_path TEXT;
 ALTER TABLE projects ADD COLUMN default_branch TEXT NOT NULL DEFAULT 'main';
 ALTER TABLE projects ADD COLUMN sprint_branch   TEXT NOT NULL DEFAULT 'sprint';
+ALTER TABLE projects ADD COLUMN remote_url      TEXT; -- GitHub o mirror (opcional, sin credenciales)
+
+-- sprints: un sprint agrupa tareas en la rama de sprint y se consolida con tag
+-- id, project_id, number, name, branch, target_branch, tag, status (active|closed),
+-- started_by, started_at, closed_by, closed_at, merge_commit, backup_path,
+-- codeowners_commit, push_status (JSON por etapa main|tag|sprint); UNIQUE(project_id, number)
 
 -- members: rol de proyecto + especialidades
 -- role: owner | admin | developer | reviewer
@@ -522,6 +528,11 @@ Endpoints nuevos o cambiados:
 | `POST` | `/api/projects/:id/merges/:mergeId/approve\|reject` | no autor | Voto *four eyes*; satisface `approve:<dominio>` según capacidades |
 | `POST` | `/api/projects/:id/merges/:mergeId/queue` | owner/admin o `approve:merge` | Encola/re-encola el merge (exige aprobaciones sensibles) |
 | `POST` | `/api/projects/:id/merges/:mergeId/cancel` | autor/admin | Cancela un MR pendiente |
+| `GET` | `/api/projects/:id/sprints` | miembro | Sprint activo, historial, remoto, ramas y `taskBaseBranch` |
+| `POST` | `/api/projects/:id/sprints` | owner/admin | Abre un sprint (`{name?}`): reinicia la rama `sprint` desde `main`, tag `sprint-NN` |
+| `POST` | `/api/projects/:id/sprints/close` | owner/admin | Cierra el sprint activo: bloquea tareas/MRs abiertos, genera `.github/CODEOWNERS`, merge `--no-ff` a `main`, tag anotado y backup bundle |
+| `PUT` | `/api/projects/:id/remote` | owner/admin | Configura el remoto de publicación (`{url}`, rechaza credenciales embebidas) |
+| `POST` | `/api/projects/:id/sprints/push` | owner/admin | Publica o reanuda el push por etapas (`main`, `tag`, `sprint`) al remoto |
 | `GET` | `/api/projects/:id/audit` | admin+ | Auditoría |
 
 Además, los MR de rutas `sensitive` del manifiesto exponen en `MergeView`
@@ -545,6 +556,10 @@ UI:
   de la tarea actual y solicitudes de ampliación con aprobar/rechazar.
 - **Miembros** (F2.4): edición inline de especialidades y capacidades por
   miembro (solo owner/admin).
+- **Panel «Sprints»** (F2.5): ramas y `taskBaseBranch`, abrir/cerrar sprint
+  (owner/admin), remoto del proyecto, historial con tag, merge commit, commit
+  de CODEOWNERS, backup y etapas del push (`main`, `tag`, `sprint`) con
+  reanudación e idempotencia.
 - **Auditoría** filtrable por usuario, tarea y acción.
 
 ## 12. Fases
@@ -556,7 +571,7 @@ UI:
 | **F2.2 Worktrees y claims** | Creación/limpieza de worktrees, `policy.ts`, claims con TTL/backoff/relevo, panel «quién edita qué», jail con `realpath`. `smoke:claims`. | 2–3 días |
 | **F2.3 Merge queue** | MR, diff, aprobaciones, cola con lock, conflictos, auditoría. `smoke:merge`. | 2–3 días |
 | **F2.4 Especialidades y orquestador** | ✅ Manifiesto, perfiles de agente, cálculo de `writeSet`, expansiones, coordinador multiagente. `smoke:roles`. | 2–3 días |
-| **F2.5 Sprint y GitHub** | Rama de sprint, tag, backup, push por etapas, generación de CODEOWNERS. | 1–2 días |
+| **F2.5 Sprint y GitHub** | ✅ Rama de sprint, tag, backup, push por etapas, generación de CODEOWNERS. `smoke:sprint`. | 1–2 días |
 | **F5** | Sandbox real: contenedor o usuario de SO por tarea, sin `run_bash` libre. | posterior |
 
 ## 13. Criterios de aceptación
@@ -574,8 +589,13 @@ UI:
 7. Un run cancelado libera sus claims al expirar el TTL (o al cancelar).
 8. Un agente no puede escribir fuera de su `writeSet` aunque el prompt se lo
    pida; el error es explícito y auditado.
-9. `npm run check` y `build:web` verdes, más `smoke:security`, `smoke:claims`,
-   `smoke:merge` y `smoke:roles`.
+9. Un sprint abierto hace que las tareas y sus MR apunten a la rama `sprint`;
+   cerrar con tareas activas falla, y cerrar sin pendientes produce
+   `.github/CODEOWNERS`, merge `--no-ff` a `main`, tag `sprint-NN` y backup
+   bundle. Un push fallido en una etapa se puede reanudar sin repetir las ya
+   completadas y sin filtrar credenciales.
+10. `npm run check` y `build:web` verdes, más `smoke:security`, `smoke:claims`,
+    `smoke:merge`, `smoke:roles` y `smoke:sprint`.
 
 ## 14. Decisiones abiertas
 
@@ -649,5 +669,14 @@ UI:
   `requiredApprovals`; agente denegado al escribir `fragua.project.json` sin
   owner/admin y al usar `run_bash`; UI «Equipo IA», perfil en Miembros y
   capacidades en la cola de merges. Verificado con `npm run smoke:roles`.
-- **F2.5 Sprint y GitHub — ⏳ pendiente**: rama de sprint, tag, backup, push por
-  etapas y generación de `.github/CODEOWNERS`.
+- **F2.5 Sprint y GitHub — ✅ implementado**: `sprint.ts` (`SprintService`,
+  `buildCodeowners`, `normalizeRemoteUrl`), `projects.remote_url` y tabla
+  `sprints`; las tareas y sus MR nacen de la rama `sprint` cuando hay sprint
+  activo; apertura reiniciando la rama desde `main`; cierre solo owner/admin y
+  sin tareas activas ni MRs abiertos contra la rama, con `.github/CODEOWNERS`
+  determinista desde `manifest.domains`, merge `--no-ff` a `main`, tag anotado
+  `sprint-NN` y backup bundle de todas las refs; push opcional a GitHub/mirror
+  por etapas reanudables e idempotentes (`main`, `tag`, `sprint`) con token solo
+  en el servidor (`FRAGUA_GITHUB_TOKEN`/`GITHUB_TOKEN`/`GH_TOKEN`, sin
+  credenciales en URLs ni entorno de agentes/checks), auditoría `sprint.*` y
+  panel «Sprints» en la UI. Verificado con `npm run smoke:sprint`.

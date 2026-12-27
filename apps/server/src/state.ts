@@ -3,6 +3,7 @@ import path from "node:path";
 import {
   ClaimService,
   MergeService,
+  SprintService,
   homeDir,
   loadConfig,
   saveConfig,
@@ -28,6 +29,7 @@ export class AppState {
   userProviders: UserProviderStore;
   claims: ClaimService;
   merges: MergeService;
+  sprints: SprintService;
   authSecret: string;
   runtime: RuntimeManager;
   tools: ToolDef[];
@@ -89,6 +91,7 @@ export class AppState {
       ...(checksOverride !== null ? { checksOverride } : {}),
       checkTimeoutMs: envNum("MERGE_CHECK_TIMEOUT_MS", 120_000),
     });
+    this.sprints = new SprintService(this.team, this.sessions);
     this.authSecret = loadOrCreateSecret(path.join(homeDir(), "auth.key"));
     this.userProviders = new UserProviderStore(
       path.join(homeDir(), "team.db"),

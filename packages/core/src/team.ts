@@ -32,6 +32,8 @@ export interface Project {
   defaultBranch: string;
   /** Rama donde se integran las tareas del sprint (F2.5). */
   sprintBranch: string;
+  /** Remoto opcional de GitHub (o mirror git local) para publicar sprints. */
+  remoteUrl: string | null;
   created: string;
 }
 
@@ -78,6 +80,51 @@ export interface ScopeExpansion {
   decidedAt: string | null;
   expiresAt: string | null;
 }
+
+export type SprintStatus = "active" | "closed";
+
+/** Etapas del push a GitHub/mirror al publicar un sprint cerrado (F2.5). */
+export type SprintPushStageName = "main" | "tag" | "sprint";
+
+export interface SprintPushStageState {
+  status: "pending" | "ok" | "error";
+  at: string | null;
+  error: string | null;
+}
+
+/** Sprint del proyecto: agrupa tareas en una rama y se consolida con tag. */
+export interface Sprint {
+  id: string;
+  projectId: string;
+  number: number;
+  name: string;
+  branch: string;
+  targetBranch: string;
+  tag: string;
+  status: SprintStatus;
+  startedBy: string;
+  startedAt: string;
+  closedBy: string | null;
+  closedAt: string | null;
+  mergeCommit: string | null;
+  backupPath: string | null;
+  codeownersCommit: string | null;
+  /** JSON con el estado de cada etapa del push (`main`, `tag`, `sprint`). */
+  pushStatus: string;
+}
+
+export type SprintPatch = Partial<
+  Pick<
+    Sprint,
+    | "status"
+    | "closedBy"
+    | "closedAt"
+    | "mergeCommit"
+    | "backupPath"
+    | "codeownersCommit"
+    | "pushStatus"
+  >
+>;
 
 export interface CreateUserInput {
   email: string;
@@ -249,6 +296,7 @@ export class TeamStore {
         workspace_path TEXT,
         default_branch TEXT NOT NULL DEFAULT 'main',
         sprint_branch  TEXT NOT NULL DEFAULT 'sprint',
+        remote_url     TEXT,
         created   TEXT NOT NULL
       );
 
@@ -349,6 +397,27 @@ export class TeamStore {
         updated   TEXT NOT NULL,
         PRIMARY KEY (merge_id, user_id)
       );
+
+      CREATE TABLE IF NOT EXISTS sprints (
+        id                 TEXT PRIMARY KEY,
+        project_id         TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        number             INTEGER NOT NULL,
+        name               TEXT NOT NULL,
+        branch             TEXT NOT NULL,
+        target_branch      TEXT NOT NULL,
+        tag                TEXT NOT NULL,
+        status             TEXT NOT NULL DEFAULT 'active',
+        started_by         TEXT NOT NULL,
+        started_at         TEXT NOT NULL,
+        closed_by          TEXT,
+        closed_at          TEXT,
+        merge_commit       TEXT,
+        backup_path        TEXT,
+        codeowners_commit  TEXT,
+        push_status        TEXT NOT NULL DEFAULT '{}',
+        UNIQUE (project_id, number)
+      );
+      CREATE INDEX IF NOT EXISTS idx_sprints_project ON sprints(project_id, number);
     `);
 
     // Migración: DBs creadas antes de token_version.
@@ -380,6 +449,9 @@ export class TeamStore {
       this.db.exec(
         "ALTER TABLE projects ADD COLUMN sprint_branch TEXT NOT NULL DEFAULT 'sprint'",
       );
+    }
+    if (!projectColumns.has("remote_url")) {
+      this.db.exec("ALTER TABLE projects ADD COLUMN remote_url TEXT");
     }
     const memberColumns = new Set(
       (
@@ -529,6 +601,7 @@ export class TeamStore {
       workspacePath: resolvedWorkspace,
       defaultBranch: defaultBranch(resolvedWorkspace),
       sprintBranch: "sprint",
+      remoteUrl: null,
       created: new Date().toISOString(),
     };
     this.db.exec("BEGIN");
@@ -564,7 +637,7 @@ export class TeamStore {
       .prepare(
         `SELECT p.id, p.name, p.owner_id AS ownerId, p.workspace_path AS workspacePath,
                 p.default_branch AS defaultBranch, p.sprint_branch AS sprintBranch,
-                p.created, m.role
+                p.remote_url AS remoteUrl, p.created, m.role
            FROM projects p
            JOIN members m ON m.project_id = p.id
           WHERE m.user_id = ?
@@ -578,7 +651,7 @@ export class TeamStore {
       .prepare(
         `SELECT id, name, owner_id AS ownerId, workspace_path AS workspacePath,
                 default_branch AS defaultBranch, sprint_branch AS sprintBranch,
-                created
+                remote_url AS remoteUrl, created
            FROM projects WHERE id = ?`,
       )
       .get(id) as Project | undefined;
@@ -1288,6 +1361,119 @@ export class TeamStore {
       )
       .run(reason, now, sessionId);
     return Number(result.changes);
+  }
+
+  // --- Remoto y sprints (F2.5) ---------------------------------------------
+
+  setProjectRemote(projectId: string, remoteUrl: string | null): void {
+    this.db
+      .prepare("UPDATE projects SET remote_url = ? WHERE id = ?")
+      .run(remoteUrl, projectId);
+  }
+
+  private readonly sprintColumns = `id, project_id AS projectId, number, name, branch,
+    target_branch AS targetBranch, tag, status, started_by AS startedBy, started_at AS startedAt,
+    closed_by AS closedBy, closed_at AS closedAt, merge_commit AS mergeCommit,
+    backup_path AS backupPath, codeowners_commit AS codeownersCommit,
+    push_status AS pushStatus`;
+
+  createSprint(input: {
+    projectId: string;
+    number: number;
+    name: string;
+    branch: string;
+    targetBranch: string;
+    tag: string;
+    startedBy: string;
+  }): Sprint {
+    const sprint: Sprint = {
+      id: newId("spr"),
+      projectId: input.projectId,
+      number: input.number,
+      name: input.name,
+      branch: input.branch,
+      targetBranch: input.targetBranch,
+      tag: input.tag,
+      status: "active",
+      startedBy: input.startedBy,
+      startedAt: new Date().toISOString(),
+      closedBy: null,
+      closedAt: null,
+      mergeCommit: null,
+      backupPath: null,
+      codeownersCommit: null,
+      pushStatus: "{}",
+    };
+    this.db
+      .prepare(
+        `INSERT INTO sprints (
+           id, project_id, number, name, branch, target_branch, tag, status,
+           started_by, started_at, closed_by, closed_at, merge_commit,
+           backup_path, codeowners_commit, push_status
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, '{}')`,
+      )
+      .run(
+        sprint.id,
+        sprint.projectId,
+        sprint.number,
+        sprint.name,
+        sprint.branch,
+        sprint.targetBranch,
+        sprint.tag,
+        sprint.status,
+        sprint.startedBy,
+        sprint.startedAt,
+      );
+    return sprint;
+  }
+
+  getSprint(id: string): Sprint | undefined {
+    return this.db
+      .prepare(`SELECT ${this.sprintColumns} FROM sprints WHERE id = ?`)
+      .get(id) as Sprint | undefined;
+  }
+
+  getActiveSprint(projectId: string): Sprint | undefined {
+    return this.db
+      .prepare(
+        `SELECT ${this.sprintColumns} FROM sprints
+          WHERE project_id = ? AND status = 'active'
+          ORDER BY number DESC LIMIT 1`,
+      )
+      .get(projectId) as Sprint | undefined;
+  }
+
+  listSprints(projectId: string): Sprint[] {
+    return this.db
+      .prepare(
+        `SELECT ${this.sprintColumns} FROM sprints
+          WHERE project_id = ? ORDER BY number DESC, id DESC`,
+      )
+      .all(projectId) as unknown as Sprint[];
+  }
+
+  updateSprint(id: string, patch: SprintPatch): Sprint {
+    const current = this.getSprint(id);
+    if (!current) throw new Error(`Sprint no encontrado: ${id}`);
+    const next: Sprint = { ...current, ...patch };
+    this.db
+      .prepare(
+        `UPDATE sprints
+            SET status = ?, closed_by = ?, closed_at = ?, merge_commit = ?,
+                backup_path = ?, codeowners_commit = ?, push_status = ?
+          WHERE id = ?`,
+      )
+      .run(
+        next.status,
+        next.closedBy,
+        next.closedAt,
+        next.mergeCommit,
+        next.backupPath,
+        next.codeownersCommit,
+        next.pushStatus,
+        id,
+      );
+    return next;
   }
 
   // --- Auditoría -----------------------------------------------------------

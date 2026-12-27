@@ -254,6 +254,55 @@ export function createDetachedWorktree(repo: string, worktreePath: string, ref: 
   }
 }
 
+/** Crea un worktree temporal que hace checkout de una rama existente (sin cambiarla). */
+export function createBranchWorktree(
+  repo: string,
+  worktreePath: string,
+  branch: string,
+): void {
+  mkdirSync(path.dirname(worktreePath), { recursive: true });
+  const res = gitExec(repo, ["worktree", "add", worktreePath, branch]);
+  if (!res.ok) {
+    throw new Error(
+      `no se pudo crear el worktree temporal de la rama «${branch}»: ${(res.stderr || res.stdout).trim() || "error"}`,
+    );
+  }
+}
+
+/** Fuerza una rama local a apuntar a `ref` (debe existir y no estar activa). */
+export function setBranchRef(repo: string, branch: string, ref: string): GitExecResult {
+  return gitExec(repo, ["branch", "-f", branch, ref]);
+}
+
+/** Mueve una rama local al commit indicado sin hacer checkout (p. ej. sprint). */
+export function updateBranchRef(repo: string, branch: string, commit: string): GitExecResult {
+  return gitExec(repo, ["update-ref", `refs/heads/${branch}`, commit]);
+}
+
+export function revParse(repo: string, ref: string): string {
+  const res = gitExec(repo, ["rev-parse", "--verify", ref]);
+  return res.ok ? res.stdout.trim() : "";
+}
+
+export function tagExists(repo: string, tag: string): boolean {
+  return gitExec(repo, ["rev-parse", "--verify", "--quiet", `refs/tags/${tag}`]).ok;
+}
+
+/** Crea un tag anotado con la identidad de Fragua. */
+export function createTag(
+  repo: string,
+  tag: string,
+  ref: string,
+  message: string,
+): GitExecResult {
+  return gitExec(repo, [...GIT_IDENTITY, "tag", "-a", tag, "-m", message, ref]);
+}
+
+/** Empaqueta todas las refs del repo en un bundle de backup. */
+export function createBundle(repo: string, file: string): GitExecResult {
+  return gitExec(repo, ["bundle", "create", file, "--all"], { timeoutMs: 120_000 });
+}
+
 /** Elimina un worktree (a la fuerza) y poda registros huérfanos. */
 export function removeWorktree(repo: string, worktreePath: string): void {
   gitExec(repo, ["worktree", "remove", "--force", worktreePath]);

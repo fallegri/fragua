@@ -193,6 +193,7 @@ export interface Project {
   workspacePath?: string;
   defaultBranch?: string;
   sprintBranch?: string;
+  remoteUrl?: string | null;
   created: string;
   role?: ProjectRole;
 }
@@ -372,6 +373,66 @@ export interface TaskScopeInfo {
   expansions: ScopeExpansion[];
   actorKind: "human" | "agent";
   actorId: string | null;
+}
+
+// --- Sprints y publicación (F2.5) -------------------------------------------
+
+export type SprintStatus = "active" | "closed";
+
+export type SprintPushStageName = "main" | "tag" | "sprint";
+
+export interface SprintPushStage {
+  stage: SprintPushStageName;
+  ref: string;
+  status: "pending" | "ok" | "error";
+  at: string | null;
+  error: string | null;
+}
+
+export interface SprintView {
+  id: string;
+  projectId: string;
+  number: number;
+  name: string;
+  branch: string;
+  targetBranch: string;
+  tag: string;
+  status: SprintStatus;
+  startedBy: string;
+  startedAt: string;
+  closedBy: string | null;
+  closedAt: string | null;
+  mergeCommit: string | null;
+  backupPath: string | null;
+  codeownersCommit: string | null;
+  startedByName: string | null;
+  closedByName: string | null;
+  pushStages: SprintPushStage[];
+}
+
+export interface SprintStatusView {
+  active: SprintView | null;
+  sprints: SprintView[];
+  remoteUrl: string | null;
+  branches: {
+    defaultBranch: string;
+    sprintBranch: string;
+    taskBaseBranch: string;
+  };
+}
+
+export interface SprintPushResult {
+  ok: boolean;
+  sprint: SprintView;
+  failedStage: SprintPushStageName | null;
+  error: string | null;
+  skipped: SprintPushStageName[];
+}
+
+export interface SprintCloseResult {
+  sprint: SprintView;
+  codeowners: string;
+  backupPath: string;
 }
 
 // --- Mi IA (F3) ------------------------------------------------------------

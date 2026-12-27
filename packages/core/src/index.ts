@@ -1,6 +1,7 @@
 export * from "./types.js";
 export * from "./attachments.js";
 export * from "./config.js";
+export * from "./env.js";
 export * from "./provider/index.js";
 export * from "./provider/openai.js";
 export * from "./provider/anthropic.js";
@@ -21,3 +22,4 @@ export * from "./manifest.js";
 export * from "./orchestrator.js";
 export * from "./worktree.js";
 export * from "./merge.js";
+export * from "./sprint.js";

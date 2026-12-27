@@ -74,16 +74,18 @@ GTX 1070 8 GB (Pascal, sin FlashAttention) + 32 GB RAM.
 
 - **F1 ✅** servidor LAN (`0.0.0.0`), auth (scrypt + cookie HMAC revocable),
   proyectos y miembros con roles. Ver [TEAM-LAN-F1.md](./TEAM-LAN-F1.md).
-- **F2 ⏳** trabajo paralelo por roles. F2.0 seguridad ✅, F2.1 proyecto/tarea
+- **F2 ✅** trabajo paralelo por roles. F2.0 seguridad ✅, F2.1 proyecto/tarea
   (repo y worktree por tarea, membresía, UI de proyecto) ✅, F2.2
   claims/policy/auditoría (TTL, backoff, relevo, break-glass, jail realpath,
-  `run_bash` solo owner/admin, panel Claims) ✅ y F2.3 merge queue (MR, diff,
+  `run_bash` solo owner/admin, panel Claims) ✅, F2.3 merge queue (MR, diff,
   aprobaciones *four eyes*, cola serializada con lock, checks, conflictos,
   panel Merges) ✅, F2.4 especialidades y orquestador (manifiesto
   `fragua.project.json`, perfiles de agente, `writeSet` por dominio,
   solapamiento RTS/CTS, expansiones con TTL, `approve:merge` y capacidades
-  sensibles, orquestador multiagente, panel «Equipo IA») ✅; F2.5 pendiente
-  (sprint y GitHub). Plan en [TEAM-LAN-F2.md](./TEAM-LAN-F2.md).
+  sensibles, orquestador multiagente, panel «Equipo IA») ✅ y F2.5 sprints y
+  GitHub (rama de sprint, `.github/CODEOWNERS`, merge a `main` con tag y backup
+  bundle, push por etapas reanudable, panel Sprints) ✅. Plan en
+  [TEAM-LAN-F2.md](./TEAM-LAN-F2.md).
 - **F3 ✅** «Mi IA» por usuario, visión y PDF. Ver
   [TEAM-LAN-F3.md](./TEAM-LAN-F3.md).
 - **F4–F6 ⏳** catálogo de modelos, companion, fallback, presencia.

@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
+import { withoutCredentials } from "./env.js";
 import type {
   MergeApproval,
   MergeDecision,
@@ -36,6 +37,7 @@ import {
   removeTaskWorktree,
   removeWorktree,
   resetHard,
+  updateBranchRef,
   unresolvedConflictFiles,
   unmergedFiles,
   type GitDiffStat,
@@ -170,12 +172,7 @@ interface CheckResult {
 
 function runCheckCommand(check: MergeCheck, cwd: string, timeoutMs: number): Promise<CheckResult> {
   return new Promise((resolve) => {
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    for (const key of Object.keys(env)) {
-      if (/^(GITHUB_TOKEN|GH_TOKEN|GITHUB_PAT|GH_ENTERPRISE_TOKEN|NPM_TOKEN)$/i.test(key)) {
-        delete env[key];
-      }
-    }
+    const env: NodeJS.ProcessEnv = withoutCredentials();
     let child: ChildProcess;
     try {
       child = spawn(check.cmd, { cwd, shell: true, windowsHide: true, env });
@@ -807,20 +804,6 @@ export class MergeService {
       }
 
       ensureFraguaExcluded(project.workspacePath);
-      const activeBranch = currentBranchAt(project.workspacePath);
-      if (activeBranch !== current.targetBranch) {
-        this.team.updateMergeRequest(current.id, {
-          status: "conflict",
-          lastError: `la rama de integración «${current.targetBranch}» no está activa en el repo del proyecto (rama actual: ${activeBranch || "detached"})`,
-        });
-        audit("merge.conflict", {
-          mergeId: current.id,
-          reason: "wrong_target_branch",
-          activeBranch,
-          targetBranch: current.targetBranch,
-        });
-        return;
-      }
       const dirty = dirtyFiles(project.workspacePath);
       if (dirty.length) {
         this.team.updateMergeRequest(current.id, {
@@ -1001,7 +984,14 @@ export class MergeService {
         }
         const headRes = gitExec(mergeDir, ["rev-parse", "HEAD"]);
         const commitHash = headRes.ok ? headRes.stdout.trim() : "";
-        const reset = resetHard(project.workspacePath, commitHash || "HEAD");
+        // Si la rama de integración es la activa del repo principal, se avanza con
+        // reset --hard (deja el checkout limpio). Si no (p. ej. la rama del sprint
+        // mientras el repo sigue en main), se mueve solo la ref de la rama.
+        const activeBranch = currentBranchAt(project.workspacePath);
+        const reset =
+          activeBranch === current.targetBranch
+            ? resetHard(project.workspacePath, commitHash || "HEAD")
+            : updateBranchRef(project.workspacePath, current.targetBranch, commitHash || "HEAD");
         if (!reset.ok) {
           cleanupTmp();
           reject(

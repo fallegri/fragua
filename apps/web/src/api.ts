@@ -23,6 +23,9 @@ import type {
   ScopeExpansion,
   ServerRole,
   Session,
+  SprintCloseResult,
+  SprintPushResult,
+  SprintStatusView,
   TaskScopeInfo,
   TreeNode,
   User,
@@ -232,6 +235,31 @@ export const api = {
   cancelMerge: (projectId: string, mergeId: string) =>
     json<{ merge: MergeRequest }>(`/api/projects/${projectId}/merges/${mergeId}/cancel`, {
       method: "POST",
+    }),
+  sprints: (projectId: string) =>
+    json<SprintStatusView>(`/api/projects/${projectId}/sprints`),
+  startSprint: (projectId: string, name?: string) =>
+    json<{ sprint: SprintStatusView["sprints"][number] }>(
+      `/api/projects/${projectId}/sprints`,
+      {
+        method: "POST",
+        body: JSON.stringify(name?.trim() ? { name } : {}),
+      },
+    ),
+  closeSprint: (projectId: string, sprintId?: string) =>
+    json<SprintCloseResult>(`/api/projects/${projectId}/sprints/close`, {
+      method: "POST",
+      body: JSON.stringify(sprintId ? { sprintId } : {}),
+    }),
+  setRemote: (projectId: string, url: string | null) =>
+    json<{ remoteUrl: string | null }>(`/api/projects/${projectId}/remote`, {
+      method: "PUT",
+      body: JSON.stringify({ url }),
+    }),
+  pushSprint: (projectId: string, sprintId?: string) =>
+    json<SprintPushResult>(`/api/projects/${projectId}/sprints/push`, {
+      method: "POST",
+      body: JSON.stringify(sprintId ? { sprintId } : {}),
     }),
   getSession: (id: string) =>
     json<{ session: Session; messages: ChatMessage[] }>(`/api/sessions/${id}`),

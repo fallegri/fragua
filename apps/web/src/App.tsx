@@ -6,6 +6,7 @@ import { ClaimsPanel } from "./components/ClaimsPanel.js";
 import { MembersPanel } from "./components/MembersPanel.js";
 import { MergeQueuePanel } from "./components/MergeQueuePanel.js";
 import { RolesPanel } from "./components/RolesPanel.js";
+import { SprintPanel } from "./components/SprintPanel.js";
 import { ModelsPanel } from "./components/ModelsPanel.js";
 import { MyAIPanel } from "./components/MyAIPanel.js";
 import { Sidebar } from "./components/Sidebar.js";
@@ -67,6 +68,7 @@ export default function App() {
   const [showClaims, setShowClaims] = useState(false);
   const [showMerges, setShowMerges] = useState(false);
   const [showRoles, setShowRoles] = useState(false);
+  const [showSprints, setShowSprints] = useState(false);
   const [openingReview, setOpeningReview] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -658,6 +660,13 @@ export default function App() {
                     >
                       Merges
                     </button>
+                    <button
+                      className="btn small ghost"
+                      onClick={() => setShowSprints(true)}
+                      title="Sprints, tag, backup y publicación en GitHub/mirror"
+                    >
+                      Sprints
+                    </button>
                     {current &&
                       current.projectId === project.id &&
                       current.branch &&
@@ -959,6 +968,27 @@ export default function App() {
             }
             currentUserId={auth.user?.id ?? null}
             onClose={() => setShowMerges(false)}
+            onChanged={() => {
+              void refreshSessions();
+              if (current) {
+                void api
+                  .getSession(current.id)
+                  .then((res) => {
+                    setCurrent((prev) =>
+                      prev && prev.id === res.session.id ? res.session : prev,
+                    );
+                  })
+                  .catch(() => undefined);
+              }
+            }}
+          />
+          <SprintPanel
+            open={showSprints}
+            projectId={project.id}
+            projectName={project.name}
+            role={project.role ?? null}
+            serverRole={serverRole}
+            onClose={() => setShowSprints(false)}
             onChanged={() => {
               void refreshSessions();
               if (current) {

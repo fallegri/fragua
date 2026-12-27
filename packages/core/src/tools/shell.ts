@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { withoutCredentials } from "../env.js";
 import type { ToolDef } from "../types.js";
 import { optNum, str, truncate } from "./util.js";
 
@@ -25,13 +26,8 @@ export const bashTool: ToolDef = {
     const isWin = process.platform === "win32";
 
     return new Promise((resolve) => {
-      // Sin credenciales de GitHub en el entorno del comando del agente.
-      const env: NodeJS.ProcessEnv = { ...process.env };
-      for (const key of Object.keys(env)) {
-        if (/^(GITHUB_TOKEN|GH_TOKEN|GITHUB_PAT|GH_ENTERPRISE_TOKEN)$/i.test(key)) {
-          delete env[key];
-        }
-      }
+      // Sin credenciales de GitHub/NPM en el entorno del comando del agente.
+      const env: NodeJS.ProcessEnv = withoutCredentials();
       const child = spawn(command, {
         cwd: ctx.workspace,
         shell: true,
