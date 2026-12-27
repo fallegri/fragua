@@ -11,6 +11,7 @@ export function MembersPanel({
   onClose,
   onAdd,
   onRemove,
+  onUpdateProfile,
 }: {
   open: boolean;
   projectName: string;
@@ -20,11 +21,18 @@ export function MembersPanel({
   onClose: () => void;
   onAdd: (email: string, role: ProjectRole) => Promise<void>;
   onRemove: (userId: string) => Promise<void>;
+  onUpdateProfile: (
+    userId: string,
+    patch: { specialties?: string[]; capabilities?: string[] },
+  ) => Promise<void>;
 }) {
   const [email, setEmail] = useState("");
   const [newRole, setNewRole] = useState<ProjectRole>("member");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editSpecialties, setEditSpecialties] = useState("");
+  const [editCapabilities, setEditCapabilities] = useState("");
 
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<ServerRole>("member");
@@ -64,6 +72,35 @@ export function MembersPanel({
     setError(null);
     try {
       await onRemove(userId);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const splitList = (raw: string) =>
+    raw
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  const startEdit = (m: ProjectMember) => {
+    setEditingId(m.user.id);
+    setEditSpecialties(m.specialties.join(", "));
+    setEditCapabilities(m.capabilities.join(", "));
+    setError(null);
+  };
+
+  const saveProfile = async (userId: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await onUpdateProfile(userId, {
+        specialties: splitList(editSpecialties),
+        capabilities: splitList(editCapabilities),
+      });
+      setEditingId(null);
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -138,8 +175,62 @@ export function MembersPanel({
                   )}
                 </div>
                 <div className="muted small">{m.user.email}</div>
+                {(m.specialties.length > 0 || m.capabilities.length > 0) && (
+                  <div className="row gap wrap" style={{ marginTop: 4 }}>
+                    {m.specialties.map((s) => (
+                      <span key={`sp-${s}`} className="pill small" title="Especialidad">
+                        {s}
+                      </span>
+                    ))}
+                    {m.capabilities.map((c) => (
+                      <span key={`cap-${c}`} className="pill small ok" title="Capacidad de aprobación">
+                        {c}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {editingId === m.user.id && (
+                  <div className="row gap wrap" style={{ marginTop: 6 }}>
+                    <input
+                      className="input"
+                      placeholder="especialidades (ej. backend, dba)"
+                      value={editSpecialties}
+                      onChange={(e) => setEditSpecialties(e.target.value)}
+                    />
+                    <input
+                      className="input"
+                      placeholder="capacidades (ej. approve:merge)"
+                      value={editCapabilities}
+                      onChange={(e) => setEditCapabilities(e.target.value)}
+                    />
+                    <button
+                      className="btn small primary"
+                      disabled={busy}
+                      onClick={() => void saveProfile(m.user.id)}
+                    >
+                      Guardar
+                    </button>
+                    <button
+                      className="btn small ghost"
+                      disabled={busy}
+                      onClick={() => setEditingId(null)}
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                )}
               </div>
               <div className="model-actions">
+                {canManage && editingId !== m.user.id && (
+                  <button
+                    className="btn small ghost"
+                    disabled={busy}
+                    onClick={() => startEdit(m)}
+                    title="Editar especialidades y capacidades de aprobación"
+                  >
+                    Perfil
+                  </button>
+                )}
                 {canManage && m.role !== "owner" && (
                   <button
                     className="btn small danger"

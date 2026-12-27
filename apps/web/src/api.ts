@@ -2,6 +2,7 @@ import type {
   AgentEvent,
   AuditEntry,
   AuthState,
+  AgentProfile,
   ChatAttachment,
   ChatMessage,
   FileClaim,
@@ -13,12 +14,16 @@ import type {
   ModelInfo,
   MergeDiffResult,
   MergeRequest,
+  OrchestrationPlanItem,
   Project,
+  ProjectManifest,
   ProjectMember,
   ProjectRole,
   RuntimeStatus,
+  ScopeExpansion,
   ServerRole,
   Session,
+  TaskScopeInfo,
   TreeNode,
   User,
   UserProvider,
@@ -96,6 +101,69 @@ export const api = {
     json<{ members: ProjectMember[] }>(`/api/projects/${id}/members/${userId}`, {
       method: "DELETE",
     }),
+  updateMember: (
+    id: string,
+    userId: string,
+    patch: { role?: ProjectRole; specialties?: string[]; capabilities?: string[] },
+  ) =>
+    json<{ member: ProjectMember | null; members: ProjectMember[] }>(
+      `/api/projects/${id}/members/${userId}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      },
+    ),
+  getManifest: (id: string) =>
+    json<{ manifest: ProjectManifest; exists: boolean; error: string | null }>(
+      `/api/projects/${id}/manifest`,
+    ),
+  putManifest: (id: string, manifest: ProjectManifest) =>
+    json<{ manifest: ProjectManifest; manifestCommit: boolean }>(
+      `/api/projects/${id}/manifest`,
+      { method: "PUT", body: JSON.stringify(manifest) },
+    ),
+  profiles: (id: string) =>
+    json<{
+      profiles: AgentProfile[];
+      domains: Record<string, { write: string[] }>;
+      specialties: string[];
+    }>(`/api/projects/${id}/profiles`),
+  orchestrate: (
+    id: string,
+    input: {
+      title?: string;
+      tasks: { title: string; specialty: string; paths?: string[]; model?: string; mode?: Mode }[];
+    },
+  ) =>
+    json<{ plan: OrchestrationPlanItem[]; tasks: Session[]; sessions: Session[] }>(
+      `/api/projects/${id}/orchestrate`,
+      { method: "POST", body: JSON.stringify(input) },
+    ),
+  taskScope: (taskId: string) => json<TaskScopeInfo>(`/api/tasks/${taskId}/scope`),
+  requestScopeExpansion: (taskId: string, paths: string[], reason: string) =>
+    json<{ expansion: ScopeExpansion }>(`/api/tasks/${taskId}/scope/expand`, {
+      method: "POST",
+      body: JSON.stringify({ paths, reason }),
+    }),
+  approveScopeExpansion: (taskId: string, expansionId?: string, ttlMs?: number) =>
+    json<{ expansion: ScopeExpansion; scope: TaskScopeInfo["scope"]; expiresAt: string }>(
+      `/api/tasks/${taskId}/scope/approve`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          ...(expansionId ? { expansionId } : {}),
+          ...(ttlMs ? { ttlMs } : {}),
+        }),
+      },
+    ),
+  rejectScopeExpansion: (taskId: string, expansionId?: string, reason?: string) =>
+    json<{ expansion: ScopeExpansion }>(`/api/tasks/${taskId}/scope/reject`, {
+      method: "POST",
+      body: JSON.stringify({
+        ...(expansionId ? { expansionId } : {}),
+        ...(reason ? { reason } : {}),
+      }),
+    }),
   models: () =>
     json<{ models: ModelInfo[]; local: LocalModel[]; runtime: RuntimeStatus }>(
       "/api/models",
@@ -108,7 +176,14 @@ export const api = {
     }),
   createTask: (
     projectId: string,
-    input: { title?: string; model?: string; mode?: Mode; scope?: Record<string, unknown> },
+    input: {
+      title?: string;
+      model?: string;
+      mode?: Mode;
+      scope?: Record<string, unknown>;
+      specialties?: string[];
+      paths?: string[];
+    },
   ) =>
     json<{ task: Session; session: Session }>(`/api/projects/${projectId}/tasks`, {
       method: "POST",

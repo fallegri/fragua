@@ -20,10 +20,29 @@ import {
   SESSION_TTL_MS,
   imageMime,
   MergeError,
+  ScopeError,
+  buildTaskScope,
+  checkWrite,
+  commitAllInWorktree,
+  currentBranchAt,
+  dirtyFiles,
+  isFullWriteScope,
+  listAgentProfiles,
+  manifestHasDomains,
+  normalizeCapabilities,
   normalizeClaimKey,
+  normalizeSpecialties,
+  parseManifest,
   parseScopeJson,
+  patternCoveredBy,
+  planOrchestration,
+  readProjectManifest,
+  writeForSpecialties,
+  writesOverlap,
   type Mode,
   type Project,
+  type ProjectManifest,
+  type ProjectMembership,
   type ProjectRole,
   type Scope,
   type ServerRole,
@@ -62,6 +81,20 @@ export function createApp(state: AppState) {
       process.env.FRAGUA_CLAIM_HEARTBEAT_MS ?? process.env.CODEAI_CLAIM_HEARTBEAT_MS;
     const n = Number(raw);
     return Number.isFinite(n) && n > 0 ? Math.max(100, n) : 60_000;
+  })();
+  const maxActiveTasks = (() => {
+    const raw =
+      process.env.FRAGUA_MAX_ACTIVE_TASKS ?? process.env.CODEAI_MAX_ACTIVE_TASKS;
+    if (raw === undefined || raw === "") return 20;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 20;
+  })();
+  const expansionDefaultTtlMs = (() => {
+    const raw =
+      process.env.FRAGUA_SCOPE_EXPANSION_TTL_MS ??
+      process.env.CODEAI_SCOPE_EXPANSION_TTL_MS;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? Math.max(100, n) : 8 * 60 * 60_000;
   })();
 
   // CORS: el mismo origen no necesita cabecera; para orígenes cruzados solo
@@ -181,7 +214,7 @@ export function createApp(state: AppState) {
     c: Context<Env>,
     projectId: string,
   ):
-    | { project: Project; user: TeamUser; membership: { projectId: string; userId: string; role: ProjectRole } }
+    | { project: Project; user: TeamUser; membership: ProjectMembership }
     | { status: 401 | 403 | 404; error: string } {
     const project = state.team.getProject(projectId);
     if (!project) return { status: 404, error: "proyecto no encontrado" };
@@ -190,6 +223,36 @@ export function createApp(state: AppState) {
     const membership = state.team.getMembership(project.id, user.id);
     if (!membership) return { status: 403, error: "sin acceso al proyecto" };
     return { project, user, membership };
+  }
+
+  /** Acceso a una tarea de proyecto: sesión existente + membresía del proyecto. */
+  function taskAccess(c: Context<Env>, taskId: string) {
+    const session = state.sessions.get(taskId);
+    if (!session || !session.projectId) return { status: 404 as const, error: "tarea no encontrada" };
+    const access = projectAccess(c, session.projectId);
+    if ("status" in access) return access;
+    return { session, ...access };
+  }
+
+  /**
+   * Tareas activas cuyos writeSet (domain-scoped) se solapa con `write`.
+   * Los writeSets `**` heredados no se consideran conflicto entre sí (F2.4).
+   */
+  function activeTaskConflicts(
+    projectId: string,
+    write: string[],
+    ignoreIds: string[] = [],
+  ): { id: string; title: string }[] {
+    return state.sessions
+      .listByProject(projectId)
+      .filter((s) => {
+        if (ignoreIds.includes(s.id)) return false;
+        if (!["open", "running", "review"].includes(s.status ?? "open")) return false;
+        const otherWrite = (parseScopeJson(s.scopeJson) ?? defaultTaskScope()).write;
+        if (isFullWriteScope(otherWrite)) return false;
+        return writesOverlap(write, otherWrite);
+      })
+      .map((s) => ({ id: s.id, title: s.title }));
   }
 
   function isProjectAdmin(access: {
@@ -227,18 +290,18 @@ export function createApp(state: AppState) {
   }
 
   /** Normaliza el alcance de una tarea a las claves conocidas de `Scope`. */
-  function sanitizeScope(scope: unknown): string | null {
+  function scopeFromUnknown(scope: unknown): Scope | null {
     if (!scope || typeof scope !== "object" || Array.isArray(scope)) return null;
     const raw = scope as Record<string, unknown>;
     const list = (value: unknown) =>
       Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
-    return JSON.stringify({
+    return {
       write: list(raw.write),
       read: list(raw.read),
       deny: list(raw.deny),
       tools: list(raw.tools),
       hotspots: list(raw.hotspots),
-    });
+    };
   }
 
   /**
@@ -258,8 +321,12 @@ export function createApp(state: AppState) {
   /** Alcance efectivo de una sesión; las sesiones sueltas legadas no tienen. */
   function scopeForSession(session: Session): Scope | undefined {
     const parsed = parseScopeJson(session.scopeJson);
-    if (parsed) return parsed;
-    return session.projectId ? defaultTaskScope() : undefined;
+    const base = parsed ?? (session.projectId ? defaultTaskScope() : undefined);
+    if (!base) return undefined;
+    if (!session.projectId) return base;
+    // Ampliaciones aprobadas y aún vigentes (F2.4).
+    const extra = state.team.activeScopeExpansionPaths(session.id);
+    return extra.length ? { ...base, write: [...base.write, ...extra] } : base;
   }
 
   /**
@@ -299,13 +366,103 @@ export function createApp(state: AppState) {
     title?: string;
     model?: string;
     mode?: Mode;
-    scopeJson?: string | null;
+    scope?: unknown;
+    specialties?: string[];
+    paths?: string[];
+    actorKind?: "human" | "agent";
   }): Session {
     const { user, project } = input;
     const sessionId = newSessionId();
     let worktreePath: string | null = null;
     let branch: string | null = null;
     let baseBranch: string | null = null;
+    let scopeJson: string | null = null;
+    let assigned: {
+      domains: string[];
+      specialties: string[];
+      restricted: boolean;
+      warnings: string[];
+      write: string[];
+    } | null = null;
+
+    if (project) {
+      const manifest = readProjectManifest(project.workspacePath).manifest;
+      const membership = state.team.getMembership(project.id, user.id);
+      const privileged =
+        user.serverRole === "owner" ||
+        user.serverRole === "admin" ||
+        membership?.role === "owner" ||
+        membership?.role === "admin";
+      const hasExplicit = input.scope !== undefined && input.scope !== null;
+      const explicit = hasExplicit ? scopeFromUnknown(input.scope) : null;
+      if (hasExplicit && !explicit) throw new ScopeError(400, "scope inválido");
+      if (hasExplicit && manifestHasDomains(manifest) && !privileged) {
+        throw new ScopeError(
+          403,
+          "el manifiesto del proyecto define dominios: el alcance lo fija tu especialidad (no se admite scope explícito)",
+        );
+      }
+      const ownSpecialties = membership?.specialties ?? [];
+      let specialties: string[];
+      if (input.specialties !== undefined) {
+        const requested = normalizeSpecialties(input.specialties);
+        if (!privileged) {
+          const outside = requested.filter((s) => !ownSpecialties.includes(s));
+          if (outside.length) {
+            throw new ScopeError(
+              403,
+              `no puedes abrir tareas con especialidades que no tienes: ${outside.join(", ")}`,
+            );
+          }
+        }
+        specialties = requested.length ? requested : ownSpecialties;
+      } else {
+        specialties = ownSpecialties;
+      }
+      let paths: string[] | undefined;
+      if (input.paths !== undefined) {
+        if (!Array.isArray(input.paths) || input.paths.some((p) => typeof p !== "string")) {
+          throw new ScopeError(400, "«paths» debe ser una lista de strings");
+        }
+        paths = input.paths;
+      }
+      const derived = buildTaskScope({
+        manifest,
+        specialties,
+        paths,
+        availableTools: state.tools.map((t) => t.name),
+        explicitScope: explicit,
+      });
+      const active = state.sessions
+        .listByProject(project.id)
+        .filter((s) => ["open", "running", "review"].includes(s.status ?? "open"));
+      if (derived.restricted) {
+        const conflicts = activeTaskConflicts(project.id, derived.scope.write);
+        if (conflicts.length) {
+          const names = conflicts.map((s) => `«${s.title}» (${s.id})`).join(", ");
+          throw new ScopeError(
+            409,
+            `el writeSet de ${derived.domains.join(", ")} se solapa con tareas activas: ${names}; ` +
+              `espera a que terminen o reparte por dominio`,
+          );
+        }
+      }
+      if (maxActiveTasks > 0 && active.length >= maxActiveTasks) {
+        throw new ScopeError(
+          409,
+          `límite de ${maxActiveTasks} tareas activas en el proyecto; termina o descarta alguna`,
+        );
+      }
+      scopeJson = JSON.stringify(derived.scope);
+      assigned = {
+        domains: derived.domains,
+        specialties: derived.specialties,
+        restricted: derived.restricted,
+        warnings: derived.warnings,
+        write: derived.scope.write,
+      };
+    }
+
     if (project) {
       const slug =
         user.email
@@ -331,7 +488,7 @@ export function createApp(state: AppState) {
       });
     }
     try {
-      return state.sessions.create({
+      const created = state.sessions.create({
         id: sessionId,
         title: input.title,
         model: input.model || state.config.defaultModel,
@@ -342,12 +499,28 @@ export function createApp(state: AppState) {
         branch,
         baseBranch,
         actorId: user.id,
-        actorKind: "human",
-        scopeJson: project
-          ? (input.scopeJson ?? JSON.stringify(defaultTaskScope()))
-          : null,
+        actorKind: input.actorKind === "agent" ? "agent" : "human",
+        scopeJson,
         status: "open",
       });
+      if (project && assigned) {
+        state.team.audit({
+          projectId: project.id,
+          userId: user.id,
+          sessionId: created.id,
+          action: "task.create",
+          detail: {
+            title: created.title,
+            actorKind: created.actorKind,
+            domains: assigned.domains,
+            specialties: assigned.specialties,
+            restricted: assigned.restricted,
+            write: assigned.write,
+            ...(assigned.warnings.length ? { warnings: assigned.warnings } : {}),
+          },
+        });
+      }
+      return created;
     } catch (err) {
       if (project && worktreePath) {
         removeTaskWorktree({
@@ -772,12 +945,159 @@ export function createApp(state: AppState) {
     const body = (await c.req.json().catch(() => ({}))) as {
       email?: string;
       role?: ProjectRole;
+      specialties?: unknown;
+      capabilities?: unknown;
     };
     const target = state.team.getUserByEmail((body.email ?? "").trim());
     if (!target) return c.json({ error: "usuario no encontrado" }, 404);
-    const role: ProjectRole = body.role === "admin" ? "admin" : "member";
-    state.team.addMember(projectId, target.id, role);
-    return c.json({ members: state.team.listMembers(projectId) });
+    try {
+      const role: ProjectRole = body.role === "admin" ? "admin" : "member";
+      const specialties =
+        body.specialties !== undefined ? normalizeSpecialties(body.specialties) : undefined;
+      const capabilities =
+        body.capabilities !== undefined ? normalizeCapabilities(body.capabilities) : undefined;
+      state.team.addMember(projectId, target.id, role, { specialties, capabilities });
+      state.team.audit({
+        projectId,
+        userId: user!.id,
+        sessionId: null,
+        action: "member.add",
+        detail: { targetUserId: target.id, role, specialties, capabilities },
+      });
+      return c.json({ members: state.team.listMembers(projectId) });
+    } catch (err) {
+      if (err instanceof ScopeError) return c.json({ error: err.message }, err.status);
+      throw err;
+    }
+  });
+
+  app.patch("/api/projects/:id/members/:userId", async (c) => {
+    const access = projectAccess(c, c.req.param("id"));
+    if ("status" in access) return c.json({ error: access.error }, access.status);
+    if (!isProjectAdmin(access)) {
+      return c.json({ error: "solo owner/admin del proyecto pueden editar perfiles" }, 403);
+    }
+    const projectId = access.project.id;
+    const targetId = c.req.param("userId");
+    const current = state.team.getMembership(projectId, targetId);
+    if (!current) return c.json({ error: "miembro no encontrado" }, 404);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      role?: unknown;
+      specialties?: unknown;
+      capabilities?: unknown;
+    };
+    try {
+      let role: ProjectRole | undefined;
+      if (body.role !== undefined) {
+        if (body.role !== "admin" && body.role !== "member") {
+          return c.json({ error: "rol de proyecto inválido (admin|member)" }, 400);
+        }
+        if (access.project.ownerId === targetId || current.role === "owner") {
+          return c.json({ error: "no se puede cambiar el rol del owner del proyecto" }, 400);
+        }
+        role = body.role;
+      }
+      const specialties =
+        body.specialties !== undefined ? normalizeSpecialties(body.specialties) : undefined;
+      const capabilities =
+        body.capabilities !== undefined ? normalizeCapabilities(body.capabilities) : undefined;
+      const updated = state.team.updateMemberProfile(projectId, targetId, {
+        ...(role ? { role } : {}),
+        ...(specialties !== undefined ? { specialties } : {}),
+        ...(capabilities !== undefined ? { capabilities } : {}),
+      });
+      state.team.audit({
+        projectId,
+        userId: access.user.id,
+        sessionId: null,
+        action: "member.update",
+        detail: {
+          targetUserId: targetId,
+          ...(role ? { role } : {}),
+          ...(specialties !== undefined ? { specialties } : {}),
+          ...(capabilities !== undefined ? { capabilities } : {}),
+        },
+      });
+      return c.json({ member: updated ?? null, members: state.team.listMembers(projectId) });
+    } catch (err) {
+      if (err instanceof ScopeError) return c.json({ error: err.message }, err.status);
+      throw err;
+    }
+  });
+
+  // --- Manifiesto del proyecto (F2.4) --------------------------------------
+
+  app.get("/api/projects/:id/manifest", (c) => {
+    const access = projectAccess(c, c.req.param("id"));
+    if ("status" in access) return c.json({ error: access.error }, access.status);
+    const loaded = readProjectManifest(access.project.workspacePath);
+    return c.json({
+      manifest: loaded.manifest,
+      exists: loaded.exists,
+      error: loaded.error,
+    });
+  });
+
+  app.put("/api/projects/:id/manifest", async (c) => {
+    const access = projectAccess(c, c.req.param("id"));
+    if ("status" in access) return c.json({ error: access.error }, access.status);
+    if (!isProjectAdmin(access)) {
+      return c.json({ error: "solo owner/admin del proyecto pueden editar el manifiesto" }, 403);
+    }
+    const body = (await c.req.json().catch(() => null)) as unknown;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return c.json({ error: "manifiesto inválido: se esperaba un objeto JSON" }, 400);
+    }
+    const raw =
+      "manifest" in (body as Record<string, unknown>) &&
+      (body as Record<string, unknown>).manifest &&
+      typeof (body as Record<string, unknown>).manifest === "object"
+        ? (body as Record<string, unknown>).manifest
+        : body;
+    let manifest: ProjectManifest;
+    try {
+      manifest = parseManifest(raw);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+    const repo = access.project.workspacePath;
+    const branch = currentBranchAt(repo);
+    if (branch !== (access.project.defaultBranch || "main")) {
+      return c.json(
+        { error: `el repo principal debe estar en «${access.project.defaultBranch || "main"}» (está en «${branch || "?"}»)` },
+        409,
+      );
+    }
+    if (dirtyFiles(repo).length) {
+      return c.json({ error: "el repo principal tiene cambios sin commitear; límpialo antes" }, 409);
+    }
+    const file = path.join(repo, "fragua.project.json");
+    await fsp.writeFile(file, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+    try {
+      commitAllInWorktree({
+        worktreePath: repo,
+        message: "chore(manifest): actualizar fragua.project.json",
+        authorName: access.user.name,
+        authorEmail: access.user.email,
+      });
+    } catch (err) {
+      const restore = await fsp.readFile(file, "utf8").catch(() => "");
+      void restore;
+      return c.json({ error: `no se pudo commitear el manifiesto: ${(err as Error).message}` }, 500);
+    }
+    state.team.audit({
+      projectId: access.project.id,
+      userId: access.user.id,
+      sessionId: null,
+      action: "manifest.update",
+      detail: {
+        domains: Object.keys(manifest.domains),
+        hotspots: manifest.hotspots.length,
+        sensitive: manifest.sensitive.length,
+        deny: manifest.deny.length,
+      },
+    });
+    return c.json({ manifest, manifestCommit: true });
   });
 
   app.delete("/api/projects/:id/members/:userId", (c) => {
@@ -824,7 +1144,16 @@ export function createApp(state: AppState) {
       model?: string;
       mode?: Mode;
       scope?: unknown;
+      specialties?: unknown;
+      paths?: unknown;
     };
+    let paths: string[] | undefined;
+    if (body.paths !== undefined) {
+      if (!Array.isArray(body.paths) || body.paths.some((p) => typeof p !== "string")) {
+        return c.json({ error: "«paths» debe ser una lista de strings" }, 400);
+      }
+      paths = body.paths as string[];
+    }
     try {
       const task = createTaskSession({
         user,
@@ -832,12 +1161,367 @@ export function createApp(state: AppState) {
         title: typeof body.title === "string" ? body.title : undefined,
         model: typeof body.model === "string" ? body.model : undefined,
         mode: body.mode,
-        scopeJson: sanitizeScope(body.scope),
+        scope: body.scope,
+        specialties:
+          body.specialties !== undefined
+            ? normalizeSpecialties(body.specialties)
+            : undefined,
+        paths,
       });
       return c.json({ task, session: task }, 201);
     } catch (err) {
+      if (err instanceof ScopeError) return c.json({ error: err.message }, err.status);
       return c.json({ error: (err as Error).message }, 500);
     }
+  });
+
+  // --- Alcance, ampliaciones y orquestador (F2.4) --------------------------
+
+  app.get("/api/tasks/:id/scope", (c) => {
+    const access = taskAccess(c, c.req.param("id"));
+    if ("status" in access) return c.json({ error: access.error }, access.status);
+    const { session, project } = access;
+    const manifest = readProjectManifest(project.workspacePath).manifest;
+    const base = parseScopeJson(session.scopeJson) ?? defaultTaskScope();
+    return c.json({
+      taskId: session.id,
+      projectId: project.id,
+      baseScope: base,
+      scope: scopeForSession(session) ?? base,
+      expansions: state.team.listScopeExpansions(session.id),
+      manifest,
+      actorKind: session.actorKind ?? "human",
+      actorId: session.actorId ?? session.ownerId,
+    });
+  });
+
+  app.post("/api/tasks/:id/scope/expand", async (c) => {
+    const access = taskAccess(c, c.req.param("id"));
+    if ("status" in access) return c.json({ error: access.error }, access.status);
+    const { session, project, user } = access;
+    if (session.ownerId !== user.id) {
+      return c.json({ error: "solo el autor de la tarea puede pedir una ampliación" }, 403);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      paths?: unknown;
+      reason?: unknown;
+    };
+    if (
+      !Array.isArray(body.paths) ||
+      body.paths.length === 0 ||
+      body.paths.some((p) => typeof p !== "string")
+    ) {
+      return c.json({ error: "«paths» debe ser una lista no vacía de strings" }, 400);
+    }
+    const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+    if (!reason) return c.json({ error: "el motivo de la ampliación es obligatorio" }, 400);
+    const paths: string[] = [];
+    for (const raw of body.paths as string[]) {
+      const p = normalizeClaimKey(raw);
+      if (!p) continue;
+      if (p === ".." || p.startsWith("../") || p.includes("/../") || p.includes("..\\")) {
+        return c.json({ error: `ruta con traversal: ${raw}` }, 400);
+      }
+      if (!paths.includes(p)) paths.push(p);
+    }
+    if (!paths.length) return c.json({ error: "«paths» no contiene rutas válidas" }, 400);
+    const current = scopeForSession(session) ?? defaultTaskScope();
+    const probe: Scope = { ...current, write: ["**"] };
+    const denied = paths.filter((p) => checkWrite(probe, p) === "deny");
+    if (denied.length) {
+      return c.json(
+        { error: `ruta(s) prohibidas por el denySet del proyecto: ${denied.join(", ")}` },
+        400,
+      );
+    }
+    const fresh = paths.filter((p) => !patternCoveredBy(current.write, p));
+    if (!fresh.length) {
+      return c.json({ error: "esas rutas ya están dentro del alcance de la tarea" }, 400);
+    }
+    const manifest = readProjectManifest(project.workspacePath).manifest;
+    const requiredDomains: string[] = [];
+    for (const p of fresh) {
+      for (const [domain, def] of Object.entries(manifest.domains)) {
+        if (patternCoveredBy(def.write, p) && !requiredDomains.includes(domain)) {
+          requiredDomains.push(domain);
+        }
+      }
+    }
+    const expansion = state.team.createScopeExpansion({
+      projectId: project.id,
+      sessionId: session.id,
+      requestedBy: user.id,
+      paths: fresh,
+      reason,
+      requiredDomains,
+    });
+    state.team.audit({
+      projectId: project.id,
+      userId: user.id,
+      sessionId: session.id,
+      action: "scope.expand.request",
+      detail: {
+        expansionId: expansion.id,
+        paths: fresh,
+        reason,
+        requiredDomains,
+      },
+    });
+    return c.json({ expansion }, 201);
+  });
+
+  app.post("/api/tasks/:id/scope/approve", async (c) => {
+    const access = taskAccess(c, c.req.param("id"));
+    if ("status" in access) return c.json({ error: access.error }, access.status);
+    const { session, project, user, membership } = access;
+    const body = (await c.req.json().catch(() => ({}))) as {
+      expansionId?: unknown;
+      ttlMs?: unknown;
+    };
+    const list = state.team.listScopeExpansions(session.id);
+    const expansion =
+      typeof body.expansionId === "string" && body.expansionId
+        ? list.find((e) => e.id === body.expansionId)
+        : list.find((e) => e.status === "pending");
+    if (!expansion) return c.json({ error: "ampliación no encontrada" }, 404);
+    if (expansion.status !== "pending") {
+      return c.json({ error: `la ampliación ya fue ${expansion.status}` }, 409);
+    }
+    if (expansion.requestedBy === user.id) {
+      return c.json({ error: "quien pide la ampliación no puede aprobarla" }, 403);
+    }
+    const manifest = readProjectManifest(project.workspacePath).manifest;
+    const admin = isProjectAdmin(access);
+    const coveredBySpecialty =
+      membership.specialties.length > 0 &&
+      expansion.paths.every((p) =>
+        patternCoveredBy(writeForSpecialties(manifest, membership.specialties).write, p),
+      );
+    if (!admin && !coveredBySpecialty) {
+      return c.json(
+        {
+          error:
+            "solo un owner/admin o un miembro cuya especialidad cubra las rutas puede aprobar la ampliación",
+        },
+        403,
+      );
+    }
+    const requestedTtl = Number(body.ttlMs);
+    const ttlMs =
+      Number.isFinite(requestedTtl) && requestedTtl > 0
+        ? Math.min(Math.max(Math.floor(requestedTtl), 100), 7 * 24 * 60 * 60_000)
+        : expansionDefaultTtlMs;
+    const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+    const decided = state.team.decideScopeExpansion(expansion.id, "approved", user.id, expiresAt);
+    state.team.audit({
+      projectId: project.id,
+      userId: user.id,
+      sessionId: session.id,
+      action: "scope.expand.approve",
+      detail: {
+        expansionId: expansion.id,
+        paths: expansion.paths,
+        ttlMs,
+        expiresAt,
+        requiredDomains: expansion.requiredDomains,
+      },
+    });
+    return c.json({
+      expansion: decided,
+      scope: scopeForSession(session) ?? defaultTaskScope(),
+      expiresAt,
+    });
+  });
+
+  app.post("/api/tasks/:id/scope/reject", async (c) => {
+    const access = taskAccess(c, c.req.param("id"));
+    if ("status" in access) return c.json({ error: access.error }, access.status);
+    const { session, project, user, membership } = access;
+    const body = (await c.req.json().catch(() => ({}))) as {
+      expansionId?: unknown;
+      reason?: unknown;
+    };
+    const list = state.team.listScopeExpansions(session.id);
+    const expansion =
+      typeof body.expansionId === "string" && body.expansionId
+        ? list.find((e) => e.id === body.expansionId)
+        : list.find((e) => e.status === "pending");
+    if (!expansion) return c.json({ error: "ampliación no encontrada" }, 404);
+    if (expansion.status !== "pending") {
+      return c.json({ error: `la ampliación ya fue ${expansion.status}` }, 409);
+    }
+    if (expansion.requestedBy === user.id) {
+      return c.json({ error: "quien pide la ampliación no puede decidir sobre ella" }, 403);
+    }
+    const manifest = readProjectManifest(project.workspacePath).manifest;
+    const admin = isProjectAdmin(access);
+    const coveredBySpecialty =
+      membership.specialties.length > 0 &&
+      expansion.paths.every((p) =>
+        patternCoveredBy(writeForSpecialties(manifest, membership.specialties).write, p),
+      );
+    if (!admin && !coveredBySpecialty) {
+      return c.json(
+        {
+          error:
+            "solo un owner/admin o un miembro cuya especialidad cubra las rutas puede rechazar la ampliación",
+        },
+        403,
+      );
+    }
+    const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+    const decided = state.team.decideScopeExpansion(expansion.id, "rejected", user.id, null);
+    state.team.audit({
+      projectId: project.id,
+      userId: user.id,
+      sessionId: session.id,
+      action: "scope.expand.reject",
+      detail: {
+        expansionId: expansion.id,
+        paths: expansion.paths,
+        ...(reason ? { reason } : {}),
+      },
+    });
+    return c.json({ expansion: decided });
+  });
+
+  app.get("/api/projects/:id/profiles", (c) => {
+    const access = projectAccess(c, c.req.param("id"));
+    if ("status" in access) return c.json({ error: access.error }, access.status);
+    const manifest = readProjectManifest(access.project.workspacePath).manifest;
+    const availableTools = state.tools.map((t) => t.name);
+    return c.json({
+      profiles: listAgentProfiles(manifest, availableTools),
+      domains: manifest.domains,
+      specialties: access.membership.specialties,
+    });
+  });
+
+  app.post("/api/projects/:id/orchestrate", async (c) => {
+    const access = projectAccess(c, c.req.param("id"));
+    if ("status" in access) return c.json({ error: access.error }, access.status);
+    const { project, user } = access;
+    const body = (await c.req.json().catch(() => ({}))) as {
+      title?: unknown;
+      tasks?: unknown;
+    };
+    if (!Array.isArray(body.tasks)) {
+      return c.json({ error: "«tasks» debe ser una lista de tareas a repartir" }, 400);
+    }
+    const manifest = readProjectManifest(project.workspacePath).manifest;
+    const availableTools = state.tools.map((t) => t.name);
+    let plan;
+    try {
+      plan = planOrchestration(
+        manifest,
+        body.tasks as {
+          title?: string;
+          specialty?: string;
+          paths?: string[];
+          model?: string;
+          mode?: "plan" | "build";
+        }[],
+        { availableTools },
+      );
+    } catch (err) {
+      if (err instanceof ScopeError) return c.json({ error: err.message }, err.status);
+      throw err;
+    }
+    if (!isProjectAdmin(access)) {
+      const allowed = new Set(access.membership.specialties);
+      const forbidden = plan.filter((item) => !allowed.has(item.specialty));
+      if (forbidden.length) {
+        return c.json(
+          {
+            error:
+              "un miembro solo puede orquestar tareas de sus especialidades: " +
+              forbidden.map((f) => `${f.title} (${f.specialty})`).join(", "),
+          },
+          403,
+        );
+      }
+    }
+    const active = state.sessions
+      .listByProject(project.id)
+      .filter((s) => ["open", "running", "review"].includes(s.status ?? "open"));
+    if (maxActiveTasks > 0 && active.length + plan.length > maxActiveTasks) {
+      return c.json(
+        {
+          error:
+            `el plan necesita ${plan.length} tareas y el límite de activas es ${maxActiveTasks} ` +
+            `(activas ahora: ${active.length})`,
+        },
+        409,
+      );
+    }
+    for (const item of plan) {
+      const conflicts = activeTaskConflicts(project.id, item.write);
+      if (conflicts.length) {
+        return c.json(
+          {
+            error:
+              `el plan (${item.title}) se solapa con tareas activas: ` +
+              conflicts.map((s) => `«${s.title}» (${s.id})`).join(", "),
+          },
+          409,
+        );
+      }
+    }
+    const created: Session[] = [];
+    try {
+      const requests = body.tasks as {
+        title?: string;
+        specialty?: string;
+        paths?: string[];
+        model?: string;
+        mode?: "plan" | "build";
+      }[];
+      for (let i = 0; i < plan.length; i++) {
+        const item = plan[i]!;
+        const req = requests[i]!;
+        const task = createTaskSession({
+          user,
+          project,
+          title: item.title,
+          model: typeof req.model === "string" ? req.model : undefined,
+          mode: req.mode === "plan" ? "plan" : "build",
+          specialties: [item.specialty],
+          paths: Array.isArray(req.paths) ? req.paths : undefined,
+          actorKind: "agent",
+        });
+        created.push(task);
+      }
+    } catch (err) {
+      for (const task of created) {
+        try {
+          state.sessions.delete(task.id);
+          cleanupSessionArtifacts(task);
+        } catch {
+          // rollback best effort
+        }
+      }
+      if (err instanceof ScopeError) return c.json({ error: err.message }, err.status);
+      throw err;
+    }
+    state.team.audit({
+      projectId: project.id,
+      userId: user.id,
+      sessionId: null,
+      action: "orchestrator.plan",
+      detail: {
+        ...(typeof body.title === "string" && body.title.trim() ? { title: body.title.trim() } : {}),
+        tasks: plan.map((item, i) => ({
+          sessionId: created[i]?.id ?? null,
+          title: item.title,
+          specialty: item.specialty,
+          domains: item.domains,
+          write: item.write,
+          actorKind: "agent",
+          actorId: user.id,
+        })),
+      },
+    });
+    return c.json({ plan, tasks: created, sessions: created }, 201);
   });
 
   // --- Claims de archivo y auditoría del proyecto (F2.2) -------------------
@@ -1207,6 +1891,9 @@ export function createApp(state: AppState) {
       mode?: Mode;
       title?: string;
       projectId?: string | null;
+      scope?: unknown;
+      specialties?: unknown;
+      paths?: unknown;
     };
     let project: Project | null = null;
     if (body.projectId) {
@@ -1220,6 +1907,13 @@ export function createApp(state: AppState) {
       }
     }
     if (project && user) {
+      let paths: string[] | undefined;
+      if (body.paths !== undefined) {
+        if (!Array.isArray(body.paths) || body.paths.some((p) => typeof p !== "string")) {
+          return c.json({ error: "«paths» debe ser una lista de strings" }, 400);
+        }
+        paths = body.paths as string[];
+      }
       try {
         const session = createTaskSession({
           user,
@@ -1227,9 +1921,16 @@ export function createApp(state: AppState) {
           title: body.title,
           model: body.model,
           mode: body.mode,
+          scope: body.scope,
+          specialties:
+            body.specialties !== undefined
+              ? normalizeSpecialties(body.specialties)
+              : undefined,
+          paths,
         });
         return c.json({ session }, 201);
       } catch (err) {
+        if (err instanceof ScopeError) return c.json({ error: err.message }, err.status);
         return c.json({ error: (err as Error).message }, 500);
       }
     }

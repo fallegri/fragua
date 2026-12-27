@@ -13,6 +13,13 @@ import type {
 } from "./team.js";
 import type { Session, SessionStore } from "./session.js";
 import {
+  DEFAULT_MANIFEST,
+  readProjectManifest,
+  requiredCapabilitiesForPaths,
+  type ProjectManifest,
+  type RequiredCapability,
+} from "./manifest.js";
+import {
   abortMerge,
   branchExists,
   commitAllInWorktree,
@@ -56,10 +63,17 @@ export interface MergeApprovalView extends MergeApproval {
   userName: string | null;
 }
 
+/** Aprobación extra que exige el manifiesto para rutas sensibles. */
+export interface MergeRequirement extends RequiredCapability {
+  /** Usuarios cuya aprobación (four eyes) satisface la capacidad. */
+  satisfiedBy: string[];
+}
+
 export interface MergeView extends Omit<MergeRequest, "diffStat" | "conflictFiles"> {
   diffStat: MergeDiffStat | null;
   conflictFiles: string[];
   approvals: MergeApprovalView[];
+  requiredApprovals: MergeRequirement[];
   title: string | null;
   authorName: string | null;
 }
@@ -94,6 +108,12 @@ function parseStringArray(raw: string | null): string[] {
   } catch {
     return [];
   }
+}
+
+function parseProjectManifest(team: TeamStore, projectId: string): ProjectManifest {
+  const project = team.getProject(projectId);
+  if (!project) return DEFAULT_MANIFEST;
+  return readProjectManifest(project.workspacePath).manifest;
 }
 
 function parseDiffStat(raw: string | null): MergeDiffStat | null {
@@ -253,14 +273,39 @@ export class MergeService {
         ...approval,
         userName: this.team.getUser(approval.userId)?.name ?? null,
       }));
+    const stat = parseDiffStat(mr.diffStat);
+    const required = this.requirementsFor(parseProjectManifest(this.team, mr.projectId), mr, approvals);
     return {
       ...mr,
-      diffStat: parseDiffStat(mr.diffStat),
+      diffStat: stat,
       conflictFiles: parseStringArray(mr.conflictFiles),
       approvals,
+      requiredApprovals: required,
       title: session?.title ?? null,
       authorName: author?.name ?? null,
     };
+  }
+
+  /** Requisitos de aprobación por rutas sensibles del manifiesto. */
+  private requirementsFor(
+    manifest: ReturnType<typeof parseProjectManifest>,
+    mr: MergeRequest,
+    approvals: { userId: string; decision: MergeDecision }[],
+  ): MergeRequirement[] {
+    const files = parseDiffStat(mr.diffStat)?.files.map((f) => f.path) ?? [];
+    if (!files.length || !manifest.sensitive.length) return [];
+    const requirements = requiredCapabilitiesForPaths(manifest, files);
+    return requirements.map((req) => {
+      const satisfiedBy = approvals
+        .filter(
+          (a) =>
+            a.decision === "approve" &&
+            a.userId !== mr.authorId &&
+            this.userHasCapability(mr.projectId, a.userId, req.capability),
+        )
+        .map((a) => a.userId);
+      return { ...req, satisfiedBy };
+    });
   }
 
   list(projectId: string): MergeView[] {
@@ -319,6 +364,20 @@ export class MergeService {
       actor.serverRole === "admin" ||
       membership?.role === "owner" ||
       membership?.role === "admin"
+    );
+  }
+
+  /** ¿El miembro tiene la capacidad, o es owner/admin del servidor/proyecto? */
+  private userHasCapability(projectId: string, userId: string, capability: string): boolean {
+    const user = this.team.getUser(userId);
+    if (!user) return false;
+    if (user.serverRole === "owner" || user.serverRole === "admin") return true;
+    const membership = this.team.getMembership(projectId, userId);
+    if (!membership) return false;
+    return (
+      membership.role === "owner" ||
+      membership.role === "admin" ||
+      membership.capabilities.includes(capability)
     );
   }
 
@@ -494,8 +553,11 @@ export class MergeService {
   enqueue(projectId: string, mergeId: string, actor: TeamUser): MergeView {
     const project = this.requireProject(projectId);
     this.requireMembership(projectId, actor);
-    if (!this.canAdmin(projectId, actor)) {
-      throw new MergeError(403, "solo un owner/admin del proyecto puede encolar un merge");
+    if (!this.userHasCapability(projectId, actor.id, "approve:merge")) {
+      throw new MergeError(
+        403,
+        "solo un owner/admin del proyecto o alguien con la capacidad approve:merge puede encolar un merge",
+      );
     }
     const mr = this.team.getMergeRequest(mergeId);
     if (!mr || mr.projectId !== projectId) {
@@ -523,6 +585,18 @@ export class MergeService {
       throw new MergeError(
         400,
         "el merge necesita al menos una aprobación de otro miembro (four eyes)",
+      );
+    }
+    const manifest = readProjectManifest(project.workspacePath).manifest;
+    const required = this.requirementsFor(manifest, mr, approvals);
+    const missing = required.filter((req) => req.satisfiedBy.length === 0);
+    if (missing.length) {
+      const parts = missing.map(
+        (req) => `${req.capability} (${req.files.slice(0, 4).join(", ")})`,
+      );
+      throw new MergeError(
+        400,
+        `faltan aprobaciones de rutas sensibles: ${parts.join("; ")}`,
       );
     }
     const session = this.sessions.get(mr.sessionId);

@@ -43,11 +43,40 @@ export interface ProjectMembership {
   projectId: string;
   userId: string;
   role: ProjectRole;
+  /** Etiquetas de especialidad (no otorgan permisos por sí solas). */
+  specialties: string[];
+  /** Capacidades de aprobación (`approve:merge`, `approve:schema`, ...). */
+  capabilities: string[];
 }
 
 export interface MemberView {
   user: TeamUser;
   role: ProjectRole;
+  specialties: string[];
+  capabilities: string[];
+}
+
+export interface MemberProfilePatch {
+  role?: ProjectRole;
+  specialties?: string[];
+  capabilities?: string[];
+}
+
+/** Petición de ampliación temporal del writeSet de una tarea (F2.4). */
+export interface ScopeExpansion {
+  id: string;
+  projectId: string;
+  sessionId: string;
+  requestedBy: string;
+  paths: string[];
+  reason: string;
+  /** Dominios del manifiesto que cubren las rutas pedidas. */
+  requiredDomains: string[];
+  status: "pending" | "approved" | "rejected";
+  created: string;
+  decidedBy: string | null;
+  decidedAt: string | null;
+  expiresAt: string | null;
 }
 
 export interface CreateUserInput {
@@ -224,14 +253,33 @@ export class TeamStore {
       );
 
       CREATE TABLE IF NOT EXISTS members (
-        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-        user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        role       TEXT NOT NULL,
-        created    TEXT NOT NULL,
+        project_id        TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        user_id           TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        role              TEXT NOT NULL,
+        specialties       TEXT NOT NULL DEFAULT '[]',
+        capabilities      TEXT NOT NULL DEFAULT '[]',
+        created           TEXT NOT NULL,
         PRIMARY KEY (project_id, user_id)
       );
 
       CREATE INDEX IF NOT EXISTS idx_members_user ON members(user_id);
+
+      CREATE TABLE IF NOT EXISTS scope_expansions (
+        id               TEXT PRIMARY KEY,
+        project_id       TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        session_id       TEXT NOT NULL,
+        requested_by     TEXT NOT NULL,
+        paths            TEXT NOT NULL,
+        reason           TEXT NOT NULL,
+        required_domains TEXT NOT NULL DEFAULT '[]',
+        status           TEXT NOT NULL DEFAULT 'pending',
+        created          TEXT NOT NULL,
+        decided_by       TEXT,
+        decided_at       TEXT,
+        expires_at       TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_expansions_session
+        ON scope_expansions(session_id, status, expires_at);
 
       CREATE TABLE IF NOT EXISTS invites (
         token      TEXT PRIMARY KEY,
@@ -332,6 +380,19 @@ export class TeamStore {
       this.db.exec(
         "ALTER TABLE projects ADD COLUMN sprint_branch TEXT NOT NULL DEFAULT 'sprint'",
       );
+    }
+    const memberColumns = new Set(
+      (
+        this.db.prepare("PRAGMA table_info(members)").all() as unknown as Array<{
+          name: string;
+        }>
+      ).map((c) => c.name),
+    );
+    if (!memberColumns.has("specialties")) {
+      this.db.exec("ALTER TABLE members ADD COLUMN specialties TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!memberColumns.has("capabilities")) {
+      this.db.exec("ALTER TABLE members ADD COLUMN capabilities TEXT NOT NULL DEFAULT '[]'");
     }
 
     // Migración: proyectos anteriores a F2.1 sin repositorio propio. Se les
@@ -525,18 +586,47 @@ export class TeamStore {
 
   // --- Miembros ------------------------------------------------------------
 
+  private parseStringList(raw: string | null | undefined): string[] {
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter((v): v is string => typeof v === "string");
+    } catch {
+      return [];
+    }
+  }
+
   getMembership(projectId: string, userId: string): ProjectMembership | undefined {
-    return this.db
+    const row = this.db
       .prepare(
-        "SELECT project_id AS projectId, user_id AS userId, role FROM members WHERE project_id = ? AND user_id = ?",
+        `SELECT project_id AS projectId, user_id AS userId, role, specialties, capabilities
+           FROM members WHERE project_id = ? AND user_id = ?`,
       )
-      .get(projectId, userId) as ProjectMembership | undefined;
+      .get(projectId, userId) as
+      | {
+          projectId: string;
+          userId: string;
+          role: ProjectRole;
+          specialties: string | null;
+          capabilities: string | null;
+        }
+      | undefined;
+    if (!row) return undefined;
+    return {
+      projectId: row.projectId,
+      userId: row.userId,
+      role: row.role,
+      specialties: this.parseStringList(row.specialties),
+      capabilities: this.parseStringList(row.capabilities),
+    };
   }
 
   listMembers(projectId: string): MemberView[] {
     const rows = this.db
       .prepare(
-        `SELECT u.id, u.email, u.name, u.created, u.server_role AS serverRole, m.role
+        `SELECT u.id, u.email, u.name, u.created, u.server_role AS serverRole,
+                m.role, m.specialties, m.capabilities
            FROM members m
            JOIN users u ON u.id = m.user_id
           WHERE m.project_id = ?
@@ -549,28 +639,247 @@ export class TeamStore {
       created: string;
       serverRole: ServerRole;
       role: ProjectRole;
+      specialties: string | null;
+      capabilities: string | null;
     }>;
     return rows.map((r) => ({
       user: { id: r.id, email: r.email, name: r.name, created: r.created, serverRole: r.serverRole },
       role: r.role,
+      specialties: this.parseStringList(r.specialties),
+      capabilities: this.parseStringList(r.capabilities),
     }));
   }
 
-  addMember(projectId: string, userId: string, role: ProjectRole): void {
+  addMember(
+    projectId: string,
+    userId: string,
+    role: ProjectRole,
+    profile?: { specialties?: string[]; capabilities?: string[] },
+  ): void {
     const now = new Date().toISOString();
+    const existing = this.db
+      .prepare(
+        "SELECT specialties, capabilities FROM members WHERE project_id = ? AND user_id = ?",
+      )
+      .get(projectId, userId) as
+      | { specialties: string | null; capabilities: string | null }
+      | undefined;
+    const specialties =
+      profile?.specialties !== undefined
+        ? profile.specialties
+        : this.parseStringList(existing?.specialties);
+    const capabilities =
+      profile?.capabilities !== undefined
+        ? profile.capabilities
+        : this.parseStringList(existing?.capabilities);
     this.db
       .prepare(
-        `INSERT INTO members (project_id, user_id, role, created)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(project_id, user_id) DO UPDATE SET role = excluded.role`,
+        `INSERT INTO members (project_id, user_id, role, specialties, capabilities, created)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(project_id, user_id) DO UPDATE SET
+           role = excluded.role,
+           specialties = excluded.specialties,
+           capabilities = excluded.capabilities`,
       )
-      .run(projectId, userId, role, now);
+      .run(
+        projectId,
+        userId,
+        role,
+        JSON.stringify(specialties),
+        JSON.stringify(capabilities),
+        now,
+      );
+  }
+
+  /** Actualiza rol y/o perfil (especialidades/capacidades) de un miembro. */
+  updateMemberProfile(
+    projectId: string,
+    userId: string,
+    patch: MemberProfilePatch,
+  ): MemberView | undefined {
+    const current = this.getMembership(projectId, userId);
+    if (!current) return undefined;
+    const role = patch.role ?? current.role;
+    const specialties = patch.specialties ?? current.specialties;
+    const capabilities = patch.capabilities ?? current.capabilities;
+    this.db
+      .prepare(
+        `UPDATE members SET role = ?, specialties = ?, capabilities = ?
+          WHERE project_id = ? AND user_id = ?`,
+      )
+      .run(
+        role,
+        JSON.stringify(specialties),
+        JSON.stringify(capabilities),
+        projectId,
+        userId,
+      );
+    return this.listMembers(projectId).find((m) => m.user.id === userId);
   }
 
   removeMember(projectId: string, userId: string): void {
     this.db
       .prepare("DELETE FROM members WHERE project_id = ? AND user_id = ?")
       .run(projectId, userId);
+  }
+
+  // --- Ampliaciones de alcance (F2.4) --------------------------------------
+
+  createScopeExpansion(input: {
+    projectId: string;
+    sessionId: string;
+    requestedBy: string;
+    paths: string[];
+    reason: string;
+    requiredDomains: string[];
+  }): ScopeExpansion {
+    const expansion: ScopeExpansion = {
+      id: newId("exp"),
+      projectId: input.projectId,
+      sessionId: input.sessionId,
+      requestedBy: input.requestedBy,
+      paths: input.paths,
+      reason: input.reason,
+      requiredDomains: input.requiredDomains,
+      status: "pending",
+      created: new Date().toISOString(),
+      decidedBy: null,
+      decidedAt: null,
+      expiresAt: null,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO scope_expansions (
+           id, project_id, session_id, requested_by, paths, reason,
+           required_domains, status, created, decided_by, decided_at, expires_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL)`,
+      )
+      .run(
+        expansion.id,
+        expansion.projectId,
+        expansion.sessionId,
+        expansion.requestedBy,
+        JSON.stringify(expansion.paths),
+        expansion.reason,
+        JSON.stringify(expansion.requiredDomains),
+        expansion.created,
+      );
+    return expansion;
+  }
+
+  private rowToExpansion(row: {
+    id: string;
+    project_id: string;
+    session_id: string;
+    requested_by: string;
+    paths: string;
+    reason: string;
+    required_domains: string;
+    status: string;
+    created: string;
+    decided_by: string | null;
+    decided_at: string | null;
+    expires_at: string | null;
+  }): ScopeExpansion {
+    return {
+      id: row.id,
+      projectId: row.project_id,
+      sessionId: row.session_id,
+      requestedBy: row.requested_by,
+      paths: this.parseStringList(row.paths),
+      reason: row.reason,
+      requiredDomains: this.parseStringList(row.required_domains),
+      status: row.status as ScopeExpansion["status"],
+      created: row.created,
+      decidedBy: row.decided_by,
+      decidedAt: row.decided_at,
+      expiresAt: row.expires_at,
+    };
+  }
+
+  getScopeExpansion(id: string): ScopeExpansion | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT id, project_id, session_id, requested_by, paths, reason,
+                required_domains, status, created, decided_by, decided_at, expires_at
+           FROM scope_expansions WHERE id = ?`,
+      )
+      .get(id) as
+      | {
+          id: string;
+          project_id: string;
+          session_id: string;
+          requested_by: string;
+          paths: string;
+          reason: string;
+          required_domains: string;
+          status: string;
+          created: string;
+          decided_by: string | null;
+          decided_at: string | null;
+          expires_at: string | null;
+        }
+      | undefined;
+    return row ? this.rowToExpansion(row) : undefined;
+  }
+
+  listScopeExpansions(sessionId: string): ScopeExpansion[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, project_id, session_id, requested_by, paths, reason,
+                required_domains, status, created, decided_by, decided_at, expires_at
+           FROM scope_expansions WHERE session_id = ? ORDER BY created DESC, id DESC`,
+      )
+      .all(sessionId) as unknown as Array<{
+      id: string;
+      project_id: string;
+      session_id: string;
+      requested_by: string;
+      paths: string;
+      reason: string;
+      required_domains: string;
+      status: string;
+      created: string;
+      decided_by: string | null;
+      decided_at: string | null;
+      expires_at: string | null;
+    }>;
+    return rows.map((row) => this.rowToExpansion(row));
+  }
+
+  decideScopeExpansion(
+    id: string,
+    decision: "approved" | "rejected",
+    decidedBy: string,
+    expiresAt: string | null,
+  ): ScopeExpansion {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE scope_expansions
+            SET status = ?, decided_by = ?, decided_at = ?, expires_at = ?
+          WHERE id = ?`,
+      )
+      .run(decision, decidedBy, now, expiresAt, id);
+    return this.getScopeExpansion(id)!;
+  }
+
+  /** Rutas de ampliaciones aprobadas y aún vigentes para una tarea. */
+  activeScopeExpansionPaths(sessionId: string, now = new Date()): string[] {
+    const nowIso = now.toISOString();
+    const rows = this.db
+      .prepare(
+        `SELECT paths FROM scope_expansions
+          WHERE session_id = ? AND status = 'approved' AND expires_at IS NOT NULL AND expires_at > ?`,
+      )
+      .all(sessionId, nowIso) as unknown as Array<{ paths: string }>;
+    const out: string[] = [];
+    for (const row of rows) {
+      for (const p of this.parseStringList(row.paths)) {
+        if (!out.includes(p)) out.push(p);
+      }
+    }
+    return out;
   }
 
   // --- Invitaciones --------------------------------------------------------

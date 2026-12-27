@@ -42,6 +42,7 @@ export function MergeQueuePanel({
   projectName,
   role,
   serverRole,
+  capabilities = [],
   currentUserId,
   onClose,
   onChanged,
@@ -51,6 +52,7 @@ export function MergeQueuePanel({
   projectName: string;
   role: ProjectRole | null;
   serverRole: ServerRole | null;
+  capabilities?: string[];
   currentUserId: string | null;
   onClose: () => void;
   onChanged?: () => void;
@@ -66,6 +68,7 @@ export function MergeQueuePanel({
 
   const canAdmin =
     role === "owner" || role === "admin" || serverRole === "owner" || serverRole === "admin";
+  const canQueue = canAdmin || capabilities.includes("approve:merge");
 
   const refresh = useCallback(async () => {
     if (!projectId) return;
@@ -197,8 +200,10 @@ export function MergeQueuePanel({
 
         <p className="muted small">
           Un solo merge a la vez por proyecto (token ring). Cada MR necesita aprobación de alguien
-          distinto del autor (four eyes) y solo un owner/admin puede encolarlo. Los checks salen
-          de <code>fragua.project.json</code> o de <code>package.json</code>.
+          distinto del autor (four eyes); las rutas sensibles del manifiesto exigen además la
+          capacidad <code>approve:*</code> correspondiente. Puede encolarlo un owner/admin o
+          alguien con <code>approve:merge</code>. Los checks salen de{" "}
+          <code>fragua.project.json</code> o de <code>package.json</code>.
         </p>
 
         {notice && <div className="pill ok small">{notice}</div>}
@@ -289,6 +294,23 @@ export function MergeQueuePanel({
                     )}
                   </div>
 
+                  {(mr.requiredApprovals ?? []).length > 0 && (
+                    <div className="merge-meta">
+                      {(mr.requiredApprovals ?? []).map((req) => (
+                        <span
+                          key={req.capability}
+                          className={req.satisfiedBy.length > 0 ? "merge-add" : "pill small warn"}
+                          title={req.files.join(", ")}
+                        >
+                          {req.capability}:{" "}
+                          {req.satisfiedBy.length > 0
+                            ? `aprobado (${req.satisfiedBy.length})`
+                            : "falta aprobación"}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
                   {mr.lastError && <div className="error-text small">{mr.lastError}</div>}
 
                   {mr.conflictFiles.length > 0 && (
@@ -347,7 +369,7 @@ export function MergeQueuePanel({
                         El autor no puede aprobar su propio MR.
                       </span>
                     )}
-                    {canAdmin &&
+                    {canQueue &&
                       !frozen &&
                       mr.status !== "queued" && (
                         <button

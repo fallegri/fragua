@@ -79,8 +79,11 @@ GTX 1070 8 GB (Pascal, sin FlashAttention) + 32 GB RAM.
   claims/policy/auditoría (TTL, backoff, relevo, break-glass, jail realpath,
   `run_bash` solo owner/admin, panel Claims) ✅ y F2.3 merge queue (MR, diff,
   aprobaciones *four eyes*, cola serializada con lock, checks, conflictos,
-  panel Merges) ✅; F2.4–F2.5 pendientes (perfiles y sprint/GitHub). Plan en
-  [TEAM-LAN-F2.md](./TEAM-LAN-F2.md).
+  panel Merges) ✅, F2.4 especialidades y orquestador (manifiesto
+  `fragua.project.json`, perfiles de agente, `writeSet` por dominio,
+  solapamiento RTS/CTS, expansiones con TTL, `approve:merge` y capacidades
+  sensibles, orquestador multiagente, panel «Equipo IA») ✅; F2.5 pendiente
+  (sprint y GitHub). Plan en [TEAM-LAN-F2.md](./TEAM-LAN-F2.md).
 - **F3 ✅** «Mi IA» por usuario, visión y PDF. Ver
   [TEAM-LAN-F3.md](./TEAM-LAN-F3.md).
 - **F4–F6 ⏳** catálogo de modelos, companion, fallback, presencia.

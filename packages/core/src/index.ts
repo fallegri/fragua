@@ -17,5 +17,7 @@ export * from "./session.js";
 export * from "./agent.js";
 export * from "./prompt.js";
 export * from "./policy.js";
+export * from "./manifest.js";
+export * from "./orchestrator.js";
 export * from "./worktree.js";
 export * from "./merge.js";

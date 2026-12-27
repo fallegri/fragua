@@ -192,6 +192,21 @@ poder mergear.
   hay dos fuentes de verdad.
 - El manifiesto solo lo edita `owner`/`admin` del proyecto (es un hotspot).
 
+Implementado en F2.4 (`packages/core/src/manifest.ts`):
+
+- `parseManifest`/`readProjectManifest` validan `hotspots`, `domains.<nombre>.write`
+  (nombres `[a-z][a-z0-9_-]*`), `deny`, `sensitive` y `checks` (opcional, lista de
+  strings u objetos `{name, cmd}`). Si el archivo falta o es inválido se usan los
+  valores por defecto (`DEFAULT_MANIFEST`, deny seguro `.env*`, `.git/**`,
+  `.fragua/**`, `backups/**`).
+- Si `checks` está presente lo consume `MergeService`; si falta, `package.json`.
+- Las especialidades con alias (`procedures`→`dba`, `front`→`frontend`,
+  `api`→`backend`, `infra`→`devops`) mapean a dominios del manifiesto.
+- `GET`/`PUT /api/projects/:id/manifest`: lectura para miembros; escritura solo
+  owner/admin, con el repo principal limpio en `main`, validada y commiteada.
+- En el agente, escribir `fragua.project.json` sin ser owner/admin se deniega y
+  se audita como `policy.deny` con `reason: "manifest_admin_only"`.
+
 ### 4.3 Cálculo del alcance
 
 Al abrir una tarea, el servidor:
@@ -210,6 +225,46 @@ Al abrir una tarea, el servidor:
 
 El alcance se puede **ampliar en caliente** solo con una solicitud de expansión
 aprobada por el dueño del dominio; queda auditada y con fecha de caducidad.
+
+Implementado en F2.4 (`buildTaskScope` en `manifest.ts` y `routes.ts`):
+
+1. Al crear una tarea de proyecto se leen las especialidades del miembro (o las
+   de la tarea si son un subconjunto de las suyas; admin/owner pueden asignar
+   otras) y el manifiesto de `main`.
+2. Con dominios en el manifiesto y especialidades aplicables, el `writeSet` es la
+   unión de `domains.<esp>.write`; `paths` opcionales lo estrechan validando que
+   cada ruta cae dentro del dominio (403 si no). Si el manifiesto no define
+   dominios o el miembro no tiene especialidad, se mantiene `**` (legado) con
+   aviso `warnings` en la auditoría.
+3. `deny` = deny seguro + `manifest.deny`; `hotspots` = `DEFAULT_HOTSPOTS` +
+   `fragua.project.json` + `manifest.hotspots`; `tools` = herramientas del
+   servidor excepto `run_bash` (los admin pueden habilitarlo solo si está en su
+   scope).
+4. Un miembro no puede saltarse el manifiesto con `scope` explícito cuando el
+   proyecto define dominios (403); smokes legados sin dominios siguen enviando
+   su scope explícito. Tampoco puede pedir especialidades ajenas (403).
+5. RTS/CTS: si el nuevo `writeSet` domain-scoped se solapa con otra tarea activa
+   (open/running/review) de writeSet no-`**`, se rechaza con 409 y el nombre de
+   las tareas; los scopes `**` heredados no se bloquean entre sí. También hay
+   límite de tareas activas por proyecto (`FRAGUA_MAX_ACTIVE_TASKS`, 20).
+6. El `Scope` derivado se guarda en `sessions.scope_json` al crear tarea.
+
+Expansiones (`scope_expansions` en `team.db`, `ScopeExpansion` en `team.ts`):
+
+- `POST /api/tasks/:id/scope/expand` (solo autor): `{paths, reason}`; rechaza
+  rutas en denySet o traversal (400) y rutas ya cubiertas (400); registra
+  `requiredDomains` y audita `scope.expand.request`.
+- `POST /api/tasks/:id/scope/approve` (`{expansionId?, ttlMs?}`): no puede
+  aprobar el solicitante (403); debe ser owner/admin o un miembro cuya
+  especialidad cubra todas las rutas (403 si no). Aprueba con caducidad
+  (`ttlMs` acotado 100 ms–7 días, por defecto `FRAGUA_SCOPE_EXPANSION_TTL_MS`
+  u 8 h) y audita `scope.expand.approve`.
+- `POST /api/tasks/:id/scope/reject`: mismas reglas de autoridad; estado
+  `rejected` y auditoría `scope.expand.reject`.
+- `GET /api/tasks/:id/scope`: alcance base, alcance efectivo (con expansiones
+  aprobadas vigentes), lista de expansiones y `actorKind`/`actorId`.
+- `scopeForSession` añade a `write` las rutas de expansiones `approved` aún no
+  caducadas; al expirar dejan de aplicarse sin borrar el histórico.
 
 ## 5. Protocolo de claims (CSMA/CA)
 
@@ -424,27 +479,56 @@ Flujo típico de una feature:
 6. El merger encola y mergea; se borran worktrees y ramas; auditoría.
 7. Al cerrar el sprint: tag, backup y push a GitHub.
 
+Implementado en F2.4 (`orchestrator.ts`, `routes.ts`, UI «Equipo IA»):
+
+- `listAgentProfiles(manifest, tools)` deriva un perfil por dominio
+  (`agent-<especialidad>`, `domains`, `write`, `tools` sin `run_bash`,
+  `maxSteps`). `GET /api/projects/:id/profiles` los expone junto a `domains` y
+  las especialidades del llamante.
+- `POST /api/projects/:id/orchestrate` `{title?, tasks:[{title, specialty,
+  paths?, model?, mode?}]}`: `planOrchestration` valida el plan completo antes
+  de crear nada, calcula el `writeSet` de cada tarea desde su especialidad y
+  rechaza con 409 si dos tareas del plan se solapan (hay que dividir por
+  frontera de contrato). Respeta el límite de tareas activas y los conflictos
+  con tareas activas existentes.
+- Cada tarea creada es una sesión/worktree/rama propias con
+  `actorKind: "agent"` y `actorId` = humano que lanzó el plan (hereda su
+  autoridad; un member solo puede orquestar especialidades que él tiene, 403 si
+  no). Auditoría `orchestrator.plan` con dominios, writeSets, `actorKind` y
+  `actorId` por tarea; `task.create` por cada tarea.
+- Los agentes pasan por la misma policy/claims/merge queue que los humanos; no
+  heredan `autoApprove` global si son de un member y solo pueden encolar merge
+  si su humano tiene `approve:merge` (o es owner/admin).
+
 ## 11. API y UI
 
 Endpoints nuevos o cambiados:
 
 | Método | Ruta | Quién | Qué hace |
 |---|---|---|---|
-| `POST` | `/api/projects/:id/tasks` | developer+ | Crea tarea: worktree, rama, alcance, claims reservados |
-| `GET` | `/api/projects/:id/tasks` | miembro | Tareas activas, rama, estado, autor |
-| `GET` | `/api/projects/:id/claims` | miembro | Quién edita qué, con TTL |
-| `POST` | `/api/projects/:id/claims/:key/release` | titular/admin | Libera o rompe un claim |
-| `POST` | `/api/projects/:id/claims/:key/request` | developer+ | Pide relevo |
-| `POST` | `/api/tasks/:id/scope/expand` | autor | Solicitud de expansión |
-| `POST` | `/api/tasks/:id/scope/approve` | dueño dominio | Aprueba expansión |
-| `POST` | `/api/projects/:id/merges` | autor/admin | Abre MR (`{sessionId}`): snapshot + diff |
-| `GET` | `/api/projects/:id/merges` | miembro | Lista MRs de la cola |
-| `GET` | `/api/projects/:id/merges/:mergeId` | miembro | Detalle de un MR |
+| `GET` | `/api/projects/:id/manifest` | miembro | Manifiesto efectivo (o defaults) y si existe |
+| `PUT` | `/api/projects/:id/manifest` | owner/admin | Valida y commitea `fragua.project.json` en `main` |
+| `PATCH` | `/api/projects/:id/members/:userId` | owner/admin | Rol y/o perfil: `specialties`, `capabilities` (`approve:*`) |
+| `POST` | `/api/projects/:id/tasks` | miembro | Crea tarea: worktree, rama, alcance derivado del manifiesto, claims |
+| `GET/POST` | `/api/projects/:id/merges` | miembro / autor | Lista MRs / abre MR (`{sessionId}`): snapshot + diff |
+| `GET` | `/api/projects/:id/profiles` | miembro | Perfiles de agente derivados del manifiesto |
+| `POST` | `/api/projects/:id/orchestrate` | miembro (sus especialidades) / admin | Plan multiagente con writeSets disjuntos → tareas `agent` |
+| `GET` | `/api/tasks/:id/scope` | miembro | Alcance base/efectivo, expansiones y actor |
+| `POST` | `/api/tasks/:id/scope/expand` | autor | Solicitud de expansión (`{paths, reason}`) |
+| `POST` | `/api/tasks/:id/scope/approve` | dueño dominio / admin | Aprueba expansión con TTL |
+| `POST` | `/api/tasks/:id/scope/reject` | dueño dominio / admin | Rechaza expansión |
+| `GET` | `/api/projects/:id/merges/:mergeId` | miembro | Detalle de un MR (incluye `requiredApprovals`) |
 | `GET` | `/api/projects/:id/merges/:mergeId/diff` | miembro | Diff y stat del MR |
-| `POST` | `/api/projects/:id/merges/:mergeId/approve\|reject` | no autor | Voto *four eyes* |
-| `POST` | `/api/projects/:id/merges/:mergeId/queue` | owner/admin | Encola/re-encola el merge |
+| `POST` | `/api/projects/:id/merges/:mergeId/approve\|reject` | no autor | Voto *four eyes*; satisface `approve:<dominio>` según capacidades |
+| `POST` | `/api/projects/:id/merges/:mergeId/queue` | owner/admin o `approve:merge` | Encola/re-encola el merge (exige aprobaciones sensibles) |
 | `POST` | `/api/projects/:id/merges/:mergeId/cancel` | autor/admin | Cancela un MR pendiente |
 | `GET` | `/api/projects/:id/audit` | admin+ | Auditoría |
+
+Además, los MR de rutas `sensitive` del manifiesto exponen en `MergeView`
+`requiredApprovals` (`capability`, `patterns`, `files`, `satisfiedBy`), y
+`MergeService` exige al encolar que cada capacidad requerida tenga una
+aprobación de alguien distinto del autor con esa capacidad (owner/admin del
+servidor o proyecto las satisfacen; también `members.capabilities`).
 
 UI:
 
@@ -454,7 +538,13 @@ UI:
   liberar/pedir.
 - **Badge de claim** en la tarjeta de sesión y aviso al intentar escribir.
 - **Solicitud de expansión** con diff propuesto y aprobación del dueño.
-- **Cola de merge** con checks, conflictos y botón de merge (solo autorizados).
+- **Cola de merge** con checks, conflictos, requisitos de capacidades y botón de
+  merge (solo autorizados).
+- **Panel «Equipo IA»** (F2.4): edición del manifiesto para owner/admin, lista
+  de perfiles de agente, formulario de plan multiagente (`orchestrate`), alcance
+  de la tarea actual y solicitudes de ampliación con aprobar/rechazar.
+- **Miembros** (F2.4): edición inline de especialidades y capacidades por
+  miembro (solo owner/admin).
 - **Auditoría** filtrable por usuario, tarea y acción.
 
 ## 12. Fases
@@ -465,7 +555,7 @@ UI:
 | **F2.1 Proyecto y tarea** | `projects.workspace_path`, `sessions.project_id` + worktree/branch/scope, membresía en todos los endpoints, UI de proyecto al crear sesión. | 1–2 días |
 | **F2.2 Worktrees y claims** | Creación/limpieza de worktrees, `policy.ts`, claims con TTL/backoff/relevo, panel «quién edita qué», jail con `realpath`. `smoke:claims`. | 2–3 días |
 | **F2.3 Merge queue** | MR, diff, aprobaciones, cola con lock, conflictos, auditoría. `smoke:merge`. | 2–3 días |
-| **F2.4 Especialidades y orquestador** | Manifiesto, perfiles de agente, cálculo de `writeSet`, expansiones, coordinador multiagente. `smoke:roles`. | 2–3 días |
+| **F2.4 Especialidades y orquestador** | ✅ Manifiesto, perfiles de agente, cálculo de `writeSet`, expansiones, coordinador multiagente. `smoke:roles`. | 2–3 días |
 | **F2.5 Sprint y GitHub** | Rama de sprint, tag, backup, push por etapas, generación de CODEOWNERS. | 1–2 días |
 | **F5** | Sandbox real: contenedor o usuario de SO por tarea, sin `run_bash` libre. | posterior |
 
@@ -543,5 +633,21 @@ UI:
   merge `--no-ff` real a `main` con conflicto devuelto al worktree, limpieza de
   worktree/rama/claims y auditoría `merge.*`; panel «Merges» y botón «Abrir
   revisión» en la UI. Verificado con `npm run smoke:merge`.
-- **F2.4–F2.5 — ⏳ pendientes**: manifiesto/perfiles/dominios y
-  sprint/GitHub.
+- **F2.4 Especialidades, expansiones y orquestador — ✅ implementado**:
+  `manifest.ts` (`parseManifest`, `readProjectManifest`, `buildTaskScope`,
+  `requiredCapabilitiesForPaths`); `orchestrator.ts` (`listAgentProfiles`,
+  `buildAgentProfile`, `planOrchestration`); migración `members.specialties` /
+  `capabilities`, tabla `scope_expansions` y auditoría; cálculo de `writeSet` por
+  dominio con `paths` opcionales, deny/hotspots del manifiesto y sin `run_bash`;
+  solapamiento 409 entre tareas domain-scoped activas y límite
+  `FRAGUA_MAX_ACTIVE_TASKS`; `PATCH /api/projects/:id/members/:userId`,
+  `GET/PUT /api/projects/:id/manifest`, `GET /api/projects/:id/profiles`,
+  `POST /api/projects/:id/orchestrate`, `GET /api/tasks/:id/scope` y
+  `POST /api/tasks/:id/scope/{expand,approve,reject}` con TTL y autoridad
+  dueño/admin; `approve:merge`, `approve:security`, `approve:schema`,
+  `approve:data`, `approve:infra` aplicadas en la cola de merge y en
+  `requiredApprovals`; agente denegado al escribir `fragua.project.json` sin
+  owner/admin y al usar `run_bash`; UI «Equipo IA», perfil en Miembros y
+  capacidades en la cola de merges. Verificado con `npm run smoke:roles`.
+- **F2.5 Sprint y GitHub — ⏳ pendiente**: rama de sprint, tag, backup, push por
+  etapas y generación de `.github/CODEOWNERS`.

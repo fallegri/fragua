@@ -200,6 +200,8 @@ export interface Project {
 export interface ProjectMember {
   user: User;
   role: ProjectRole;
+  specialties: string[];
+  capabilities: string[];
 }
 
 export interface Invite {
@@ -287,8 +289,16 @@ export interface MergeRequest {
   updated: string;
   mergedAt: string | null;
   approvals: MergeApproval[];
+  requiredApprovals?: MergeRequirement[];
   title: string | null;
   authorName: string | null;
+}
+
+export interface MergeRequirement {
+  capability: string;
+  patterns: string[];
+  files: string[];
+  satisfiedBy: string[];
 }
 
 export interface MergeDiffResult {
@@ -297,6 +307,71 @@ export interface MergeDiffResult {
   truncated: boolean;
   files: MergeDiffFile[];
   diffStat: MergeDiffStat;
+}
+
+// --- Especialidades, alcance y orquestador (F2.4) ---------------------------
+
+export interface Scope {
+  write: string[];
+  read: string[];
+  deny: string[];
+  tools: string[];
+  hotspots: string[];
+}
+
+export interface ManifestDomain {
+  write: string[];
+}
+
+export interface ProjectManifest {
+  hotspots: string[];
+  domains: Record<string, ManifestDomain>;
+  deny: string[];
+  sensitive: string[];
+  checks?: { name: string; cmd: string }[];
+}
+
+export interface ScopeExpansion {
+  id: string;
+  projectId: string;
+  sessionId: string;
+  requestedBy: string;
+  paths: string[];
+  reason: string;
+  requiredDomains: string[];
+  status: "pending" | "approved" | "rejected";
+  created: string;
+  decidedBy: string | null;
+  decidedAt: string | null;
+  expiresAt: string | null;
+}
+
+export interface AgentProfile {
+  id: string;
+  specialty: string;
+  domains: string[];
+  write: string[];
+  tools: string[];
+  maxSteps: number;
+}
+
+export interface OrchestrationPlanItem {
+  title: string;
+  specialty: string;
+  domains: string[];
+  write: string[];
+  scope: Scope;
+  profile: AgentProfile;
+}
+
+export interface TaskScopeInfo {
+  taskId: string;
+  projectId: string;
+  baseScope: Scope;
+  scope: Scope;
+  expansions: ScopeExpansion[];
+  actorKind: "human" | "agent";
+  actorId: string | null;
 }
 
 // --- Mi IA (F3) ------------------------------------------------------------

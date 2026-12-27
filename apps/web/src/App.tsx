@@ -5,6 +5,7 @@ import { Chat } from "./components/Chat.js";
 import { ClaimsPanel } from "./components/ClaimsPanel.js";
 import { MembersPanel } from "./components/MembersPanel.js";
 import { MergeQueuePanel } from "./components/MergeQueuePanel.js";
+import { RolesPanel } from "./components/RolesPanel.js";
 import { ModelsPanel } from "./components/ModelsPanel.js";
 import { MyAIPanel } from "./components/MyAIPanel.js";
 import { Sidebar } from "./components/Sidebar.js";
@@ -65,6 +66,7 @@ export default function App() {
   const [showMembers, setShowMembers] = useState(false);
   const [showClaims, setShowClaims] = useState(false);
   const [showMerges, setShowMerges] = useState(false);
+  const [showRoles, setShowRoles] = useState(false);
   const [openingReview, setOpeningReview] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -512,6 +514,15 @@ export default function App() {
     setMembers(next);
   };
 
+  const updateMemberProfile = async (
+    userId: string,
+    patch: { specialties?: string[]; capabilities?: string[] },
+  ) => {
+    if (!project) return;
+    const { members: next } = await api.updateMember(project.id, userId, patch);
+    setMembers(next);
+  };
+
   /** Abre la revisión (merge request) de la tarea actual y muestra la cola. */
   const openCurrentReview = async () => {
     if (!project || !current?.branch || openingReview) return;
@@ -625,6 +636,13 @@ export default function App() {
                       onClick={() => setShowMembers(true)}
                     >
                       Miembros
+                    </button>
+                    <button
+                      className="btn small ghost"
+                      onClick={() => setShowRoles(true)}
+                      title="Manifiesto, especialidades, perfiles de agente, orquestador y alcance"
+                    >
+                      Equipo IA
                     </button>
                     <button
                       className="btn small ghost"
@@ -900,7 +918,25 @@ export default function App() {
             members={members}
             onClose={() => setShowMembers(false)}
             onAdd={addMember}
-            serverRole={serverRole} onRemove={removeMember}
+            onRemove={removeMember}
+            onUpdateProfile={updateMemberProfile}
+            serverRole={serverRole}
+          />
+          <RolesPanel
+            open={showRoles}
+            projectId={project.id}
+            projectName={project.name}
+            role={project.role ?? null}
+            serverRole={serverRole}
+            currentTaskId={
+              current && current.projectId === project.id ? current.id : null
+            }
+            currentTaskTitle={
+              current && current.projectId === project.id ? current.title : null
+            }
+            currentUserId={auth.user?.id ?? null}
+            onClose={() => setShowRoles(false)}
+            onCreated={() => void refreshSessions()}
           />
           <ClaimsPanel
             open={showClaims}
@@ -918,6 +954,9 @@ export default function App() {
             projectName={project.name}
             role={project.role ?? null}
             serverRole={serverRole}
+            capabilities={
+              members.find((m) => m.user.id === auth.user?.id)?.capabilities ?? []
+            }
             currentUserId={auth.user?.id ?? null}
             onClose={() => setShowMerges(false)}
             onChanged={() => {

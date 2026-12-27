@@ -151,6 +151,19 @@ export async function runAgent(opts: RunOptions): Promise<string> {
         if (rawPath !== undefined) {
           const normalized = normalizeRelPath(rawPath);
           const isWrite = tool.name === "write_file" || tool.name === "edit_file";
+          // El manifiesto del proyecto solo lo edita owner/admin (F2.4).
+          if (isWrite && normalized === "fragua.project.json" && ctx.isOwnerOrAdmin === false) {
+            const content =
+              `Denegado por el alcance de la tarea: «${rawPath}» es el manifiesto del proyecto ` +
+              `y solo lo edita un owner/admin del proyecto.`;
+            ctx.audit?.("policy.deny", {
+              tool: tool.name,
+              path: normalized,
+              reason: "manifest_admin_only",
+            });
+            denyTool(content);
+            continue;
+          }
           if (isWrite && checkWrite(scope, normalized) === "deny") {
             const content =
               `Denegado por el alcance de la tarea: «${rawPath}» está fuera del writeSet ` +
