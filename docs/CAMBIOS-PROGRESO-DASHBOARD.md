@@ -99,6 +99,7 @@ estructura en esta fase: no hay claves nuevas obligatorias.
 |---|---|---|
 | 2026-12-27 | Punto de rollback `rollback-f3.8-progreso-dashboard` y creación de este documento | Tag anotado sobre `fed3d1a`; `git show rollback-f3.8-progreso-dashboard` |
 | 2026-12-27 | Implementación F3.8: progreso/SSE/reinicio de modelos al actualizar llama.cpp, dashboard 2×2 (modelo, contexto, VRAM, uptime/PID), aviso de carga y botones Detener modelo / Parar servicio | `npm.cmd run check` y `npm.cmd run build:web` en verde (ver detalle abajo) |
+| 2026-12-27 | Corrección: builds recientes de llama.cpp en Windows traen `llama-server.exe` como lanzador de ~10 KB y la implementación en `llama-server-impl.dll`; la validación lo rechazaba como «extraído parece inválido (10240 bytes)» | `assertValidLlamaServer()` valida cabecera ejecutable y suma la DLL compañera; probado contra el build real `b13736-vulkan` y con casos nuevos en `smoke:models`; `npm.cmd run check` y `npm.cmd run build:web` en verde |
 
 ### Verificación de cierre (F3.8)
 

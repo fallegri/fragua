@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { serve } from "@hono/node-server";
 import {
+  assertValidLlamaServer,
   buildFromBinaryPath,
   checkLlamaUpdate,
   isNewerLlamaBuild,
@@ -41,6 +42,89 @@ check("build nuevo detectado", isNewerLlamaBuild("b2000", "b1500") === true);
 check("build igual no es nuevo", isNewerLlamaBuild("b1500", "b1500") === false);
 check("build más viejo no es nuevo", isNewerLlamaBuild("b1000", "b1500") === false);
 check("comparación numérica y no lexicográfica", isNewerLlamaBuild("b10000", "b9999") === true);
+
+// --- validación del llama-server extraído ------------------------------------
+const peHeader = Buffer.from([0x4d, 0x5a]);
+const binaryHeader =
+  process.platform === "win32"
+    ? peHeader
+    : process.platform === "darwin"
+      ? Buffer.from([0xcf, 0xfa, 0xed, 0xfe])
+      : Buffer.from([0x7f, 0x45, 0x4c, 0x46]);
+const validError = (fn: () => void): string | null => {
+  try {
+    fn();
+    return null;
+  } catch (err) {
+    return (err as Error).message;
+  }
+};
+{
+  const dir = await mkdtemp(path.join(tmpdir(), "fragua-bincheck-"));
+  try {
+    const padded = (header: Buffer, size: number) => {
+      const buf = Buffer.alloc(size);
+      header.copy(buf);
+      return buf;
+    };
+    const bigExe = path.join(dir, "big", "llama-server");
+    await mkdir(path.dirname(bigExe), { recursive: true });
+    await writeFile(bigExe, padded(binaryHeader, 1_100_000));
+    check("binario extraído válido (>=1 MB con cabecera)", validError(() => assertValidLlamaServer(bigExe)) === null);
+
+    const junk = path.join(dir, "junk");
+    await mkdir(junk, { recursive: true });
+    const junkExe = path.join(junk, "llama-server.exe");
+    await writeFile(junkExe, padded(Buffer.from("NO"), 1_100_000));
+    const junkErr = validError(() => assertValidLlamaServer(junkExe));
+    check(
+      "binario sin cabecera ejecutable se rechaza",
+      junkErr !== null && /no es un ejecutable válido/.test(junkErr),
+      junkErr ?? "",
+    );
+
+    const smallDir = path.join(dir, "small");
+    await mkdir(smallDir, { recursive: true });
+    const smallExe = path.join(smallDir, "llama-server.exe");
+    await writeFile(smallExe, padded(binaryHeader, 10240));
+    const smallErr = validError(() => assertValidLlamaServer(smallExe));
+    check(
+      "exe pequeño sin DLL compañera se rechaza",
+      smallErr !== null && /parece inválido \(10240 bytes\)/.test(smallErr),
+      smallErr ?? "",
+    );
+
+    if (process.platform === "win32") {
+      const launcherDir = path.join(dir, "launcher");
+      await mkdir(launcherDir, { recursive: true });
+      const launcherExe = path.join(launcherDir, "llama-server.exe");
+      const implDll = path.join(launcherDir, "llama-server-impl.dll");
+      await writeFile(launcherExe, padded(peHeader, 10240));
+      await writeFile(implDll, padded(peHeader, 1_050_000));
+      check(
+        "lanzador de Windows de 10 KB con llama-server-impl.dll se acepta",
+        validError(() => assertValidLlamaServer(launcherExe)) === null,
+        validError(() => assertValidLlamaServer(launcherExe)) ?? "",
+      );
+      await writeFile(implDll, Buffer.alloc(512));
+      const brokenImplErr = validError(() => assertValidLlamaServer(launcherExe));
+      check(
+        "lanzador con DLL compañera corrupta se rechaza",
+        brokenImplErr !== null && /llama-server-impl\.dll/.test(brokenImplErr),
+        brokenImplErr ?? "",
+      );
+      await writeFile(implDll, padded(peHeader, 512));
+      const tinyImplErr = validError(() => assertValidLlamaServer(launcherExe));
+      check(
+        "lanzador con DLL compañera demasiado pequeña se rechaza",
+        tinyImplErr !== null && /parece inválido/.test(tinyImplErr),
+        tinyImplErr ?? "",
+      );
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
 
 const plat = process.platform === "win32" ? "win" : process.platform === "darwin" ? "macos" : "ubuntu";
 const arch = process.arch === "arm64" ? "arm64" : "x64";

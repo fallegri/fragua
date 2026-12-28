@@ -1,5 +1,14 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import path from "node:path";
 import { downloadFile } from "./download.js";
 
@@ -396,10 +405,7 @@ export async function installLlamaServer(
 
   const exe = findFile(dir, process.platform === "win32" ? "llama-server.exe" : "llama-server");
   if (!exe) throw new Error("No encontré llama-server en el paquete descargado");
-  const size = statSync(exe).size;
-  if (size < 1_000_000) {
-    throw new Error(`llama-server extraído parece inválido (${size} bytes)`);
-  }
+  assertValidLlamaServer(exe);
 
   // The archive is ~40-800 MB; keep only the extracted build.
   try {
@@ -417,6 +423,61 @@ export async function installLlamaServer(
     progress: 1,
   });
   return exe;
+}
+
+const MIN_SERVER_BYTES = 1_000_000;
+
+function hasExecutableHeader(file: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = openSync(file, "r");
+    const head = Buffer.alloc(4);
+    const read = readSync(fd, head, 0, 4, 0);
+    if (read < 2) return false;
+    if (process.platform === "win32") {
+      // PE/COFF: "MZ"
+      return head[0] === 0x4d && head[1] === 0x5a;
+    }
+    if (process.platform === "darwin") {
+      const magic = head.readUInt32BE(0);
+      return [0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe, 0xcafebabe].includes(magic);
+    }
+    return read >= 4 && head[0] === 0x7f && head[1] === 0x45 && head[2] === 0x4c && head[3] === 0x46;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/**
+ * Valida el `llama-server` recién extraído. Desde los builds recientes de
+ * llama.cpp para Windows el `.exe` es un lanzador pequeño (~10 KB) y la
+ * implementación real vive en `llama-server-impl.dll` (~10 MB), así que el
+ * tamaño se comprueba sumando el ejecutable y su DLL compañera.
+ */
+export function assertValidLlamaServer(exe: string): void {
+  const info = statSync(exe);
+  if (!info.isFile() || info.size === 0) {
+    throw new Error(`llama-server extraído parece inválido (${info.size} bytes)`);
+  }
+  if (!hasExecutableHeader(exe)) {
+    throw new Error(`llama-server extraído no es un ejecutable válido (${info.size} bytes)`);
+  }
+  let payloadSize = info.size;
+  if (process.platform === "win32") {
+    const impl = path.join(path.dirname(exe), "llama-server-impl.dll");
+    if (existsSync(impl)) {
+      const implStat = statSync(impl);
+      if (!implStat.isFile() || implStat.size === 0 || !hasExecutableHeader(impl)) {
+        throw new Error(`llama-server-impl.dll extraído parece inválido (${implStat.size} bytes)`);
+      }
+      payloadSize += implStat.size;
+    }
+  }
+  if (payloadSize < MIN_SERVER_BYTES) {
+    throw new Error(`llama-server extraído parece inválido (${payloadSize} bytes)`);
+  }
 }
 
 function extractArchive(archive: string, dest: string): Promise<void> {
