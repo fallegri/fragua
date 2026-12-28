@@ -10,8 +10,10 @@ import type {
   HardwareReport,
   HelperConfig,
   HelperConfigPatch,
+  GpuUsage,
   Info,
   Invite,
+  LlamaInstallState,
   LlamaUpdateInfo,
   LocalModel,
   Mode,
@@ -179,6 +181,7 @@ export const api = {
       helper: RuntimeStatus;
       helperConfig: HelperConfig;
       llamaUpdate: LlamaUpdateInfo;
+      llamaInstall: LlamaInstallState;
     }>("/api/models"),
   browseModels: (path?: string) =>
     json<BrowseResult>(
@@ -187,6 +190,11 @@ export const api = {
   checkLlamaUpdate: () =>
     json<{ llamaUpdate: LlamaUpdateInfo }>("/api/models/binary/check-update", {
       method: "POST",
+    }),
+  installBinary: (backend: "auto" | "cuda" | "vulkan" | "cpu" = "auto") =>
+    json<{ started: boolean }>("/api/models/binary/install", {
+      method: "POST",
+      body: JSON.stringify({ backend }),
     }),
   sessions: () => json<{ sessions: Session[] }>("/api/sessions"),
   createSession: (model: string, mode: Mode, projectId?: string | null) =>
@@ -344,6 +352,8 @@ export const api = {
   loadModel: (id: string) =>
     json<{ started: boolean }>(`/api/models/${id}/load`, { method: "POST" }),
   unloadModel: () => json<{ ok: boolean }>("/api/models/unload", { method: "POST" }),
+  stopService: () => json<{ ok: boolean }>("/api/models/stop", { method: "POST" }),
+  gpu: () => json<{ usage: GpuUsage | null; detectedAt: number }>("/api/gpu"),
   setHelperConfig: (patch: HelperConfigPatch) =>
     json<{ helperConfig: HelperConfig }>("/api/models/helper/config", {
       method: "PUT",
@@ -364,11 +374,6 @@ export const api = {
     json<{ model: LocalModel }>("/api/models/import", {
       method: "POST",
       body: JSON.stringify({ path, mmprojPath, label }),
-    }),
-  installBinary: (backend: "auto" | "cuda" | "vulkan" | "cpu" = "auto") =>
-    json<{ started: boolean }>("/api/models/binary/install", {
-      method: "POST",
-      body: JSON.stringify({ backend }),
     }),
   hardware: () => json<HardwareReport>("/api/hardware"),
   approve: (runId: string, approvalId: string, approved: boolean) =>

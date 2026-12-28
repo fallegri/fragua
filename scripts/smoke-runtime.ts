@@ -267,6 +267,88 @@ try {
     /Modelo desconocido/.test(unknownHelperError),
     unknownHelperError,
   );
+
+  // --- cancelar carga principal durante loading ----------------------------
+  let mainOpts: SupervisorOptions | undefined;
+  let rejectLoad: (() => void) | null = null;
+  const fakeMain = {
+    status: { state: "idle", log: [] } as RuntimeStatus,
+    get running() {
+      return this.status.state === "ready" || this.status.state === "loading";
+    },
+    resolveBinary: () => "fake-llama-server",
+    setBinaryPath() {},
+    async load(m: LocalModel) {
+      this.status = {
+        state: "loading",
+        modelId: m.id,
+        modelLabel: m.label,
+        pid: 4321,
+        startedAt: new Date().toISOString(),
+        context: 4096,
+        ngl: 99,
+        log: [],
+      };
+      mainOpts?.onStatus?.(this.status);
+      await new Promise<void>((_, reject) => {
+        rejectLoad = () => reject(new Error("llama-server se cerró durante la carga"));
+      });
+      this.status = {
+        ...this.status,
+        state: "ready",
+        baseURL: "http://127.0.0.1:9/v1",
+      };
+      mainOpts?.onStatus?.(this.status);
+      return this.status;
+    },
+    async unload() {
+      const reject = rejectLoad;
+      rejectLoad = null;
+      if (reject) reject();
+      this.status = { state: "idle", log: this.status.log };
+      mainOpts?.onStatus?.(this.status);
+    },
+  };
+  const cancelManager = new RuntimeManager({
+    home,
+    createSupervisor: (opts) => {
+      mainOpts = opts;
+      return fakeMain as unknown as LlamaSupervisor;
+    },
+  });
+  const cancelEvents: RuntimeEvent[] = [];
+  cancelManager.on((event) => cancelEvents.push(event));
+  const pendingLoad = cancelManager.load(model.id);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  check(
+    "principal: estado loading expone pid, contexto, ngl y startedAt",
+    cancelManager.status().state === "loading" &&
+      cancelManager.status().pid === 4321 &&
+      cancelManager.status().context === 4096 &&
+      cancelManager.status().ngl === 99 &&
+      Boolean(cancelManager.status().startedAt),
+    JSON.stringify(cancelManager.status()),
+  );
+  check(
+    "principal: emite status loading con metadatos",
+    cancelEvents.some(
+      (event) =>
+        event.type === "status" &&
+        event.status.state === "loading" &&
+        event.status.pid === 4321,
+    ),
+  );
+  await cancelManager.unload();
+  const cancelled = await pendingLoad;
+  check(
+    "principal: cancelar durante loading deja idle (no error)",
+    cancelled.state === "idle" && cancelManager.status().state === "idle",
+    JSON.stringify(cancelled),
+  );
+  check(
+    "principal: emite status idle final",
+    cancelEvents.some((event) => event.type === "status" && event.status.state === "idle"),
+  );
 } finally {
   await rm(home, { recursive: true, force: true });
 }

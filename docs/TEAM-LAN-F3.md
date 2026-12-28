@@ -118,6 +118,7 @@ de 8 KB. El texto completo queda en `.fragua/uploads/` para `read_file`.
 | **F3.5** | Companion WebSocket (F5): sin puertos abiertos, IPs dinámicas | ⏳ |
 | **F3.6** | Cargador dual: modelo principal en GPU + ayudante en RAM/CPU (`-ngl 0 --threads`), `helper/<id>` y tool `ask_helper` | ✅ |
 | **F3.7** | Comprobación de actualización de llama.cpp al iniciar (con aviso y botón) y buscador de GGUF/`mmproj` en el equipo servidor | ✅ |
+| **F3.8** | Progreso visible al actualizar llama.cpp + mini dashboard de carga/estado + botones Detener modelo / Parar servicio | ✅ |
 
 Orden recomendado: **F3.1 → F3.2 → F3.3 → F3.4**. Así el dev de frontend puede
 probar su Qwen3-VL en su PC en cuanto termine F3.2, F3.3 añade los PDFs
@@ -222,6 +223,35 @@ El apagado del servidor descarga ambos runtimes (`runtime.unloadAll()`).
   elegir el GGUF y, en otro campo, el `mmproj`; el archivo se sigue usando en
   su sitio.
 
+### F3.8: progreso de actualización, dashboard y parar servicio
+
+- **Progreso de llama.cpp**: `installLlamaServer()` acepta `onProgress` y
+  `beforeExtract`; reporta `resolving`, `downloading` (bytes/total, también
+  para el runtime CUDA), `extracting` y `done`. El servidor mantiene
+  `llamaInstall` (`idle`, `resolving`, `downloading`, `extracting`,
+  `restarting`, `done`, `error`) con versión, backend, asset, progreso, error
+  y resultado del reinicio; se expone en `/api/info`, `/api/models` y por SSE
+  (`llama_install`). `POST /api/models/binary/install` devuelve `409` si ya
+  hay una instalación en curso. Antes de extraer se detienen principal y
+  ayudante (archivos bloqueados en Windows) y se recargan al terminar con el
+  mismo modelo/configuración; si falla la extracción se intenta restaurarlos.
+  `POST /api/models/:id/load` devuelve `409` si hay carga o instalación en
+  curso. En la UI: barra, texto de fase, spinner, botones deshabilitados,
+  aviso final de éxito/error y chip de actualización en el topbar.
+- **Carga y dashboard**: `RuntimeStatus` añade `pid`, `startedAt`, `context`,
+  `ngl`, `threads`, `modelLabel` y `modelFile`; el supervisor notifica cambios
+  en vivo (`onStatus`). Al cargar un modelo el panel permanece abierto con
+  «Cargando `<modelo>` en GPU/RAM…» y spinner/tiempo; el topbar muestra
+  `GPU: cargando…` / `RAM: cargando…`. La tarjeta **Principal (GPU)** tiene un
+  mini dashboard 2×2: **Modelo**, **Contexto** (`-ngl`), **VRAM** (uso/total,
+  GPU y temperatura vía `GET /api/gpu` cacheado, o VRAM detectada como
+  fallback) y **Uptime/PID**.
+- **Detener / parar**: **Detener modelo** (o «Cancelar carga» si está
+  cargando) libera solo el principal; cancelar durante `loading` deja `idle`
+  (no `error`). **Parar servicio** nuevo `POST /api/models/stop` (owner/admin)
+  descarga principal y ayudante (`unloadAll`) sin apagar Fragua. Ambos botones
+  quedan ocultos para miembros; `GET /api/gpu` es solo lectura.
+
 ### Tamaño según GPU del cliente
 
 | VRAM | Modelo recomendado | Contexto |
@@ -269,6 +299,13 @@ El apagado del servidor descarga ambos runtimes (`runtime.unloadAll()`).
       permisos owner/admin en `check-update` y `browse`; explorador lista
       carpetas y `.gguf` con tamaño y rechaza rutas inexistentes. Verificado
       con `smoke:models` y `smoke:security`; `check` y `build:web` en verde.
+- [x] F3.8: `installLlama` simulado reporta fases/progreso por SSE, `409` en
+      instalación/carga concurrente, se detienen y recargan principal y ayudante
+      con el mismo modelo/configuración, `llamaInstall` en `/api/info` y
+      `/api/models`; cancelar una carga deja `idle` y expone `pid`/contexto/
+      y `startedAt`; `POST /api/models/stop` (owner/admin) deja ambos `idle`;
+      `GET /api/gpu` responde a miembros. Verificado con `smoke:runtime`,
+      `smoke:models`, `smoke:security`, `check` y `build:web` en verde.
 
 ## 8b. Implementación (estado)
 
@@ -335,6 +372,27 @@ Archivos principales:
       `api.ts`, `types.ts`, `styles.css`: aviso/botones de actualización y
       modal de búsqueda de GGUF/`mmproj`.
     - `scripts/smoke-models.ts`, `scripts/smoke-security.ts`: cobertura nueva.
+  - F3.8:
+    - `packages/runtime/src/binary.ts`: `LlamaInstallProgress`,
+      `LlamaInstallState`, `onProgress`/`beforeExtract` en
+      `installLlamaServer()`.
+    - `packages/runtime/src/supervisor.ts`: metadatos de carga (`pid`,
+      `startedAt`, `context`, `ngl`, `threads`, `modelLabel`, `modelFile`) y
+      `onStatus`.
+    - `packages/runtime/src/manager.ts`: eventos de estado en vivo, cancelación
+      de carga principal a `idle`, `createSupervisor` para pruebas y evento
+      `llama_install`.
+    - `packages/runtime/src/hardware.ts`: `readGpuUsage()` (`nvidia-smi`).
+    - `apps/server/src/state.ts`: `llamaInstall`, `startInstall()`,
+      `installLlama` inyectable, parada/reinicio de modelos en la instalación.
+    - `apps/server/src/routes.ts`: `llamaInstall` en `/api/info` y
+      `/api/models`, `409` en instalación/carga concurrente, `POST
+      /api/models/stop`, `GET /api/gpu` cacheado.
+    - `apps/web/src/components/ModelsPanel.tsx`, `App.tsx`, `api.ts`,
+      `types.ts`, `styles.css`: barra de progreso, dashboard 2×2, avisos de
+      carga, chips del topbar y botones Detener modelo / Parar servicio.
+    - `scripts/smoke-runtime.ts`, `scripts/smoke-models.ts`,
+      `scripts/smoke-security.ts`: cobertura nueva.
 
 Notas de comportamiento:
 

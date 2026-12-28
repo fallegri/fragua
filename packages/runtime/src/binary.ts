@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import { downloadFile } from "./download.js";
 
-type Backend = "auto" | "cuda" | "vulkan" | "cpu";
+export type Backend = "auto" | "cuda" | "vulkan" | "cpu";
 
 interface ReleaseAsset {
   name: string;
@@ -45,6 +45,57 @@ export interface CheckLlamaUpdateOptions {
   binaryPath?: string | null;
   fetcher?: FetchLike;
   timeoutMs?: number;
+}
+
+export type LlamaInstallPhase = "resolving" | "downloading" | "extracting" | "done";
+
+/** Progreso que reporta `installLlamaServer()` mientras descarga y extrae. */
+export interface LlamaInstallProgress {
+  phase: LlamaInstallPhase;
+  /** Tag del release (p. ej. `b2000`). */
+  version?: string;
+  /** Backend elegido (`vulkan`, `cuda`, `cpu`). */
+  backend?: string;
+  /** Asset que se está descargando/instalando. */
+  asset?: string;
+  received?: number;
+  total?: number;
+  /** 0..1 dentro de la fase actual. */
+  progress?: number;
+}
+
+export interface InstallLlamaOptions {
+  fetcher?: FetchLike;
+  onProgress?: (progress: LlamaInstallProgress) => void;
+  /** Se espera antes de extraer (p. ej. para detener llama-server). */
+  beforeExtract?: () => Promise<void>;
+}
+
+export type LlamaInstallStatePhase =
+  | "idle"
+  | "resolving"
+  | "downloading"
+  | "extracting"
+  | "restarting"
+  | "done"
+  | "error";
+
+/** Estado completo de una instalación/actualización de llama.cpp en el servidor. */
+export interface LlamaInstallState {
+  phase: LlamaInstallStatePhase;
+  version?: string;
+  backend?: string;
+  asset?: string;
+  received?: number;
+  total?: number;
+  progress?: number;
+  error?: string;
+  startedAt?: string;
+  finishedAt?: string;
+  /** Había modelos activos y se intentó reiniciarlos tras instalar. */
+  restarted?: boolean;
+  /** Aviso si algún modelo activo no se pudo recargar. */
+  restartError?: string;
 }
 
 class ReleaseHttpError extends Error {
@@ -207,9 +258,12 @@ export async function installLlamaServer(
   home: string,
   backend: Backend = "auto",
   onLog: (line: string) => void = () => {},
-  fetcher: FetchLike = fetch,
+  options: InstallLlamaOptions = {},
 ): Promise<string> {
+  const { fetcher = fetch, onProgress, beforeExtract } = options;
+  onProgress?.({ phase: "resolving", backend });
   const { release, plat } = await findRelease(fetcher);
+  const version = release.tag_name.trim() || undefined;
 
   const assets = release.assets.filter(
     (a) =>
@@ -242,24 +296,93 @@ export async function installLlamaServer(
   const archive = path.join(home, "bin", `${tag}-${used}${ext}`);
 
   onLog(`descargando ${asset.name} (${(asset.size / 1e6).toFixed(0)} MB)`);
-  await downloadFile(asset.browser_download_url, archive, () => {}, undefined, undefined);
+  onProgress?.({
+    phase: "downloading",
+    version,
+    backend: used,
+    asset: asset.name,
+    received: 0,
+    total: asset.size,
+    progress: 0,
+  });
+  await downloadFile(
+    asset.browser_download_url,
+    archive,
+    (p) => {
+      const total = p.total ?? asset.size;
+      onProgress?.({
+        phase: "downloading",
+        version,
+        backend: used,
+        asset: asset.name,
+        received: p.received,
+        total,
+        progress: total > 0 ? Math.min(1, p.received / total) : undefined,
+      });
+    },
+    undefined,
+    undefined,
+  );
 
+  await beforeExtract?.();
   onLog(`extrayendo en ${dir}`);
+  onProgress?.({
+    phase: "extracting",
+    version,
+    backend: used,
+    asset: asset.name,
+    progress: 1,
+  });
   await extractArchive(archive, dir);
 
   // CUDA builds link against a separately published CUDA runtime pack.
   if (used === "cuda") {
-    const version = /cuda-([\d.]+)-([a-z0-9]+)/i.exec(asset.name);
+    const cudaVersion = /cuda-([\d.]+)-([a-z0-9]+)/i.exec(asset.name);
     const cudart = assets.find(
       (a) =>
         /^cudart/i.test(a.name) &&
-        (!version ||
-          a.name.toLowerCase().includes(`cuda-${version[1]}-${version[2]}`.toLowerCase())),
+        (!cudaVersion ||
+          a.name
+            .toLowerCase()
+            .includes(`cuda-${cudaVersion[1]}-${cudaVersion[2]}`.toLowerCase())),
     );
     if (cudart) {
       const extra = path.join(home, "bin", `${tag}-cudart${ext}`);
       onLog(`descargando runtime CUDA (${(cudart.size / 1e6).toFixed(0)} MB)`);
-      await downloadFile(cudart.browser_download_url, extra, () => {}, undefined, undefined);
+      onProgress?.({
+        phase: "downloading",
+        version,
+        backend: used,
+        asset: cudart.name,
+        received: 0,
+        total: cudart.size,
+        progress: 0,
+      });
+      await downloadFile(
+        cudart.browser_download_url,
+        extra,
+        (p) => {
+          const total = p.total ?? cudart.size;
+          onProgress?.({
+            phase: "downloading",
+            version,
+            backend: used,
+            asset: cudart.name,
+            received: p.received,
+            total,
+            progress: total > 0 ? Math.min(1, p.received / total) : undefined,
+          });
+        },
+        undefined,
+        undefined,
+      );
+      onProgress?.({
+        phase: "extracting",
+        version,
+        backend: used,
+        asset: cudart.name,
+        progress: 1,
+      });
       await extractArchive(extra, dir);
       try {
         rmSync(extra, { force: true });
@@ -286,6 +409,13 @@ export async function installLlamaServer(
   }
 
   onLog(`llama-server listo (${used}): ${exe}`);
+  onProgress?.({
+    phase: "done",
+    version,
+    backend: used,
+    asset: asset.name,
+    progress: 1,
+  });
   return exe;
 }
 

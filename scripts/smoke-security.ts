@@ -212,6 +212,7 @@ try {
     ["cancel", "/api/models/mock/cancel", undefined],
     ["load", "/api/models/mock/load", undefined],
     ["unload", "/api/models/unload", undefined],
+    ["stop", "/api/models/stop", undefined],
     ["custom", "/api/models/custom", { repo: "x/y" }],
     ["import", "/api/models/import", { path: "C:/no/existe.gguf" }],
     ["binary/check-update", "/api/models/binary/check-update", undefined],

@@ -57,7 +57,7 @@ import {
   type ModelInfo,
   type UserProviderModel,
 } from "@fragua/core";
-import { installLlamaServer, buildReport, detectHardware } from "@fragua/runtime";
+import { buildReport, detectHardware, readGpuUsage } from "@fragua/runtime";
 import { Run } from "./runs.js";
 import { extractPdfText, renderPdfPages } from "./pdf.js";
 import { FailureLimiter } from "./rate-limit.js";
@@ -68,6 +68,7 @@ type Env = { Variables: { user?: TeamUser } };
 
 export function createApp(state: AppState) {
   const app = new Hono<Env>();
+  let gpuCache: { at: number; usage: Awaited<ReturnType<typeof readGpuUsage>> } | null = null;
 
   // Freno a fuerza bruta en login y a intentos de invitación en registro.
   const loginLimiter = new FailureLimiter({
@@ -1798,6 +1799,7 @@ export function createApp(state: AppState) {
       helper: state.runtime.helperStatus(),
       helperConfig: state.helperConfig(),
       llamaUpdate: state.llamaUpdate,
+      llamaInstall: state.llamaInstall,
       binary: state.runtime.supervisor.resolveBinary() ?? null,
     }),
   );
@@ -1826,6 +1828,7 @@ export function createApp(state: AppState) {
       helper: state.runtime.helperStatus(),
       helperConfig: state.helperConfig(),
       llamaUpdate: state.llamaUpdate,
+      llamaInstall: state.llamaInstall,
     });
   });
 
@@ -1847,6 +1850,15 @@ export function createApp(state: AppState) {
       home: homeDir(),
     });
     return c.json(buildReport(profile, state.runtime.list()));
+  });
+
+  // Uso en vivo de la GPU para el dashboard (solo lectura, cacheado unos segundos).
+  app.get("/api/gpu", async (c) => {
+    const now = Date.now();
+    if (!gpuCache || now - gpuCache.at > 4000) {
+      gpuCache = { at: now, usage: await readGpuUsage() };
+    }
+    return c.json({ usage: gpuCache.usage, detectedAt: gpuCache.at });
   });
 
   app.get("/api/models/events", (c) =>
@@ -2002,6 +2014,12 @@ export function createApp(state: AppState) {
   app.post("/api/models/:id/load", (c) => {
     const denied = requireServer(c, "owner", "admin");
     if (denied) return denied;
+    if (state.installing) {
+      return c.json({ error: "hay una instalación/actualización de llama.cpp en curso" }, 409);
+    }
+    if (state.runtime.status().state === "loading") {
+      return c.json({ error: "ya hay una carga de modelo en curso" }, 409);
+    }
     const id = c.req.param("id");
     void state.runtime.load(id).catch((err) => state.log(`carga: ${err.message}`));
     return c.json({ started: true }, 202);
@@ -2011,6 +2029,15 @@ export function createApp(state: AppState) {
     const denied = requireServer(c, "owner", "admin");
     if (denied) return denied;
     void state.runtime.unload();
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/models/stop", (c) => {
+    const denied = requireServer(c, "owner", "admin");
+    if (denied) return denied;
+    void state.runtime
+      .unloadAll()
+      .catch((err) => state.log(`parar servicio: ${(err as Error).message}`));
     return c.json({ ok: true });
   });
 
@@ -2086,17 +2113,9 @@ export function createApp(state: AppState) {
     const body = (await c.req.json().catch(() => ({}))) as {
       backend?: "auto" | "cuda" | "vulkan" | "cpu";
     };
-    void installLlamaServer(homeDir(), body.backend ?? "auto", (line) =>
-      state.log(line),
-    )
-      .then((binary) => {
-        state.runtime.setBinaryPath(binary);
-        state.updateConfig({ local: { llamaServerPath: binary } });
-        state.log(`llama-server instalado en ${binary}`);
-        // El build cambió: volver a comprobar si hay otro release más nuevo.
-        void state.checkLlamaUpdate();
-      })
-      .catch((err) => state.log(`instalación fallida: ${err.message}`));
+    if (!state.startInstall(body.backend ?? "auto")) {
+      return c.json({ error: "ya hay una instalación/actualización de llama.cpp en curso" }, 409);
+    }
     return c.json({ started: true }, 202);
   });
 

@@ -119,6 +119,21 @@ existe una versión más nueva de `llama.cpp`; el estado queda en la tarjeta
 (solo owner/admin). Sin conexión queda «sin conexión» sin afectar al arranque.
 Para desactivarlo: `FRAGUA_UPDATE_CHECK=off`.
 
+Al actualizar/instalar `llama.cpp` la tarjeta muestra la fase y una barra de
+progreso (buscar release, descarga con MB y porcentaje, extracción y reinicio),
+bloquea dobles clics con `409` y detiene principal/ayudante antes de extraer
+(en Windows los archivos en uso no se pueden reemplazar) para recargarlos
+después con el mismo modelo y configuración. El estado `llamaInstall` se expone
+en `/api/info`, `/api/models` y por SSE (`llama_install`).
+
+La tarjeta **Principal (GPU)** funciona como mini dashboard: estado en línea,
+modelo, endpoint, contexto/`-ngl`, VRAM y temperatura/uso de GPU (`nvidia-smi`
+si está disponible), uptime y PID. Al cargar un modelo el panel permanece
+abierto con «Cargando …» y spinner; **Detener modelo** libera la VRAM o
+cancela una carga en curso (queda `idle`), y **Parar servicio** detiene el
+`llama-server` principal y el ayudante sin apagar Fragua. Solo owner/admin ve
+los botones; los miembros siguen en modo lectura.
+
 El catálogo incluye **Qwen3-VL 4B** (`Qwen/Qwen3-VL-4B-Instruct-GGUF`). Al
 añadirlo descarga también su `mmproj`, arranca `llama-server --mmproj` y lo
 marca como **visión**: sirve para adjuntar imágenes y PDFs escaneados sin
@@ -187,7 +202,7 @@ npm run typecheck    # TS en los 4 paquetes
 npm run smoke         # tools: read/write/edit/glob/grep/bash + path jail
 npm run smoke:runtime # catálogo, args de llama-server, mmproj, store y runtime dual
 npm run smoke:helper  # ayudante en RAM: API, permisos, SSE, helper/<id> y ask_helper
-npm run smoke:models  # actualización de llama.cpp (offline/online simulado) y buscador de GGUF
+npm run smoke:models  # actualización de llama.cpp (progreso/SSE/reinicio), buscador de GGUF y parar servicio
 npm run smoke:agent   # loop del agente, plan/build y aprobaciones (LLM simulado)
 npm run smoke:api     # API + SSE + persistencia + Mi IA + PDF/visión de punta a punta
 npm run check        # todo lo anterior
@@ -211,6 +226,7 @@ npm run build:web    # UI estática; el server la sirve en :7317
 | F3.4 · VL local (Qwen3-VL + `mmproj` en el runtime) | ✅ |
 | F3.6 · Cargador dual + ayudante en RAM (`ask_helper`) | ✅ |
 | F3.7 · Actualización de llama.cpp al iniciar + buscador de GGUF | ✅ |
+| F3.8 · Progreso de actualización + dashboard + detener/parar servicio | ✅ |
 
 ## Notas
 

@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
 import { ModelBrowser } from "./ModelBrowser.js";
 import type {
+  GpuUsage,
   HardwareReport,
   HelperConfig,
   HelperConfigPatch,
+  LlamaInstallState,
   LlamaUpdateInfo,
   LocalModel,
   RuntimeStatus,
@@ -11,6 +13,37 @@ import type {
 
 type Backend = "auto" | "cuda" | "vulkan" | "cpu";
 type ProviderKind = "openai" | "anthropic" | "claude-mcp";
+
+const INSTALL_ACTIVE_PHASES = ["resolving", "downloading", "extracting", "restarting"];
+
+function isInstallActive(install: LlamaInstallState | null): boolean {
+  return install !== null && INSTALL_ACTIVE_PHASES.includes(install.phase);
+}
+
+function isServiceBusy(status: RuntimeStatus | null | undefined): boolean {
+  return (
+    status?.state === "ready" || status?.state === "loading" || status?.state === "error"
+  );
+}
+
+function formatBytesShort(bytes?: number): string {
+  if (!bytes || bytes <= 0) return "0 MB";
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
+  return `${(bytes / 1e6).toFixed(0)} MB`;
+}
+
+function formatElapsed(startedAt?: string, now = Date.now()): string {
+  if (!startedAt) return "—";
+  const started = Date.parse(startedAt);
+  if (!Number.isFinite(started)) return "—";
+  const total = Math.max(0, Math.floor((now - started) / 1000));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  if (minutes > 0) return `${minutes}m ${seconds}s`;
+  return `${seconds}s`;
+}
 
 export function ModelsPanel({
   open,
@@ -21,6 +54,8 @@ export function ModelsPanel({
   helperConfig,
   helperLogs,
   llamaUpdate,
+  llamaInstall,
+  gpuUsage,
   binary,
   logs,
   error,
@@ -34,6 +69,7 @@ export function ModelsPanel({
   onCancel,
   onLoad,
   onUnload,
+  onStopAll,
   onSaveHelperConfig,
   onLoadHelper,
   onUnloadHelper,
@@ -50,6 +86,8 @@ export function ModelsPanel({
   helperConfig: HelperConfig | null;
   helperLogs: string[];
   llamaUpdate: LlamaUpdateInfo | null;
+  llamaInstall: LlamaInstallState | null;
+  gpuUsage: GpuUsage | null;
   binary: string | null;
   logs: string[];
   error: string | null;
@@ -63,6 +101,7 @@ export function ModelsPanel({
   onCancel: (id: string) => void;
   onLoad: (id: string) => void;
   onUnload: () => void;
+  onStopAll: () => void;
   onSaveHelperConfig: (patch: HelperConfigPatch) => void;
   onLoadHelper: (patch?: HelperConfigPatch) => void;
   onUnloadHelper: () => void;
@@ -71,6 +110,7 @@ export function ModelsPanel({
   onImport: (path: string, mmprojPath?: string) => void;
   onInstall: (backend: Backend) => void;
 }) {
+  const [now, setNow] = useState(() => Date.now());
   const [repo, setRepo] = useState("");
   const [ggufPath, setGgufPath] = useState("");
   const [mmprojPath, setMmprojPath] = useState("");
@@ -97,7 +137,94 @@ export function ModelsPanel({
     helperConfig?.autostart,
   ]);
 
+  useEffect(() => {
+    if (!open) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [open]);
+
   if (!open) return null;
+
+  const install = llamaInstall;
+  const installActive = isInstallActive(install);
+  const installPercent =
+    install?.progress !== undefined
+      ? Math.round(Math.max(0, Math.min(1, install.progress)) * 100)
+      : undefined;
+  let installText: string | null = null;
+  if (install && install.phase !== "idle") {
+    switch (install.phase) {
+      case "resolving":
+        installText = "Buscando el último release de llama.cpp…";
+        break;
+      case "downloading":
+        installText = `Descargando ${install.asset ?? "llama.cpp"}${
+          install.version ? ` (${install.version})` : ""
+        }…${
+          install.total
+            ? ` ${formatBytesShort(install.received)} de ${formatBytesShort(install.total)}${
+                installPercent !== undefined ? ` (${installPercent} %)` : ""
+              }`
+            : installPercent !== undefined
+              ? ` ${installPercent} %`
+              : ""
+        }`;
+        break;
+      case "extracting":
+        installText = `Extrayendo ${install.asset ?? "llama.cpp"}…`;
+        break;
+      case "restarting":
+        installText = "Reiniciando los modelos locales…";
+        break;
+      case "done":
+        installText = `${install.version ? `llama.cpp ${install.version}` : "llama.cpp"} listo${
+          install.backend ? ` (${install.backend})` : ""
+        }${install.restarted ? " · modelos reiniciados" : ""}${
+          install.restartError ? ` · aviso: ${install.restartError}` : ""
+        }`;
+        break;
+      case "error":
+        installText = `Error al actualizar llama.cpp: ${install.error ?? "desconocido"}`;
+        break;
+    }
+  }
+  const installBarWidth =
+    install?.phase === "resolving"
+      ? 5
+      : install?.phase === "downloading"
+        ? Math.max(2, Math.min(100, installPercent ?? 0))
+        : 100;
+  const showInstallBar =
+    install !== null && install.phase !== "idle" && install.phase !== "error";
+  const installTone =
+    install?.phase === "done" ? "done" : install?.phase === "error" ? "error" : "";
+  const runtimePillTone =
+    runtime?.state === "ready"
+      ? "ok"
+      : runtime?.state === "loading"
+        ? "warn"
+        : runtime?.state === "error"
+          ? "bad"
+          : "";
+  const runtimeStateLabel =
+    runtime?.state === "ready"
+      ? "en línea"
+      : runtime?.state === "loading"
+        ? "cargando…"
+        : runtime?.state === "error"
+          ? "error"
+          : "detenido";
+  const helperPillTone =
+    helper?.state === "ready"
+      ? "ok"
+      : helper?.state === "loading"
+        ? "warn"
+        : helper?.state === "error"
+          ? "bad"
+          : "";
+  const serviceActive = isServiceBusy(runtime) || isServiceBusy(helper);
+  const bestGpu = hardware?.profile.bestGpu;
 
   const pathReady = ggufPath.trim().toLowerCase().endsWith(".gguf");
   const mmprojReady =
@@ -179,11 +306,113 @@ export function ModelsPanel({
         <div className={`runtime-card state-${runtime?.state ?? "idle"}`}>
           <div className="row">
             <strong>Principal (GPU)</strong>
-            <span className="pill">{runtime?.state ?? "idle"}</span>
+            <span className={`pill ${runtimePillTone}`}>{runtimeStateLabel}</span>
           </div>
-          {runtime?.modelId && <div className="muted small">modelo: {runtime.modelId}</div>}
-          {runtime?.baseURL && <div className="muted small">endpoint: {runtime.baseURL}</div>}
+          {runtime?.baseURL && (
+            <div className="muted small">
+              endpoint: <code>{runtime.baseURL}</code>
+            </div>
+          )}
+          {runtime?.state === "loading" && (
+            <div className="loading-banner">
+              <span className="spinner" aria-hidden="true" />
+              <span>
+                Cargando{" "}
+                <strong>{runtime.modelLabel ?? runtime.modelId ?? "modelo"}</strong> en GPU…
+                {runtime.startedAt ? ` (${formatElapsed(runtime.startedAt, now)})` : ""}
+              </span>
+            </div>
+          )}
           {runtime?.error && <div className="error-text small">{runtime.error}</div>}
+
+          <div className="svc-grid">
+            <div className="svc-card">
+              <div className="svc-label">Modelo</div>
+              <div className="svc-value" title={runtime?.modelFile ?? runtime?.modelId ?? ""}>
+                {runtime?.modelLabel ?? runtime?.modelId ?? "—"}
+              </div>
+              <div className="muted small">
+                {runtime?.state === "ready"
+                  ? "cargado en memoria"
+                  : runtime?.state === "loading"
+                    ? "cargando…"
+                    : runtime?.state === "error"
+                      ? "error"
+                      : "detenido"}
+                {runtime?.modelId && runtime?.modelLabel ? ` · ${runtime.modelId}` : ""}
+              </div>
+            </div>
+            <div className="svc-card">
+              <div className="svc-label">Contexto</div>
+              <div className="svc-value">
+                {runtime?.context
+                  ? `${runtime.context.toLocaleString("es-ES")} tokens`
+                  : "—"}
+              </div>
+              <div className="muted small">
+                {runtime?.ngl !== undefined
+                  ? `${runtime.ngl} capa(s) en GPU`
+                  : "sin modelo cargado"}
+                {runtime?.threads ? ` · ${runtime.threads} hilos` : ""}
+              </div>
+            </div>
+            <div className="svc-card">
+              <div className="svc-label">VRAM</div>
+              <div className="svc-value">
+                {gpuUsage
+                  ? `${Math.round(gpuUsage.usedBytes / 2 ** 20)} / ${Math.round(
+                      gpuUsage.totalBytes / 2 ** 20,
+                    )} MB`
+                  : bestGpu
+                    ? `${(bestGpu.totalBytes / 2 ** 30).toFixed(1)} GB`
+                    : "—"}
+              </div>
+              <div className="muted small">
+                {gpuUsage ? (
+                  <>
+                    {gpuUsage.name ?? "GPU"}
+                    {gpuUsage.temperatureC !== undefined
+                      ? ` · ${gpuUsage.temperatureC} °C`
+                      : ""}
+                    {gpuUsage.utilizationPct !== undefined
+                      ? ` · ${gpuUsage.utilizationPct} %`
+                      : ""}
+                  </>
+                ) : bestGpu ? (
+                  bestGpu.name
+                ) : (
+                  "VRAM no disponible (sin nvidia-smi)"
+                )}
+              </div>
+            </div>
+            <div className="svc-card">
+              <div className="svc-label">Uptime</div>
+              <div className="svc-value">
+                {runtime?.startedAt &&
+                (runtime.state === "ready" || runtime.state === "loading")
+                  ? formatElapsed(runtime.startedAt, now)
+                  : "—"}
+              </div>
+              <div className="muted small">
+                {runtime?.pid ? `PID ${runtime.pid}` : "sin proceso"}
+              </div>
+            </div>
+          </div>
+
+          {installText && (
+            <div className={`install-box ${installTone}`}>
+              <div className="install-row">
+                {installActive && <span className="spinner" aria-hidden="true" />}
+                <span>{installText}</span>
+              </div>
+              {showInstallBar && (
+                <div className="progress install-progress">
+                  <div style={{ width: `${installBarWidth}%` }} />
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="muted small">
             llama-server: {binary ? <code>{binary}</code> : "no instalado"}
           </div>
@@ -204,6 +433,7 @@ export function ModelsPanel({
                 <select
                   className="select compact"
                   value={backend}
+                  disabled={installActive}
                   onChange={(e) => setBackend(e.target.value as Backend)}
                   title="Backend de GPU"
                 >
@@ -215,24 +445,48 @@ export function ModelsPanel({
                 <button
                   className="btn"
                   title="Comprobar si hay una versión más nueva de llama.cpp"
-                  disabled={updateChecking}
+                  disabled={updateChecking || installActive}
                   onClick={onCheckUpdate}
                 >
                   {updateChecking ? "Comprobando…" : "Buscar actualización"}
                 </button>
                 {update?.updateAvailable && (
-                  <button className="btn primary" onClick={() => onInstall(backend)}>
+                  <button
+                    className="btn primary"
+                    disabled={installActive}
+                    onClick={() => onInstall(backend)}
+                  >
                     Actualizar a {update.latest}
                   </button>
                 )}
-                <button className="btn" onClick={() => onInstall(backend)}>
-                  {binary ? "Reinstalar llama.cpp" : "Descargar llama.cpp"}
+                <button
+                  className="btn"
+                  disabled={installActive}
+                  onClick={() => onInstall(backend)}
+                >
+                  {installActive
+                    ? "Actualizando…"
+                    : binary
+                      ? "Reinstalar llama.cpp"
+                      : "Descargar llama.cpp"}
                 </button>
-                {runtime?.state === "ready" && (
-                  <button className="btn danger" onClick={onUnload}>
-                    Liberar VRAM
+                {runtime && isServiceBusy(runtime) && (
+                  <button
+                    className="btn danger"
+                    disabled={installActive}
+                    onClick={onUnload}
+                  >
+                    {runtime.state === "loading" ? "Cancelar carga" : "Detener modelo"}
                   </button>
                 )}
+                <button
+                  className="btn danger"
+                  disabled={installActive || !serviceActive}
+                  title="Detiene llama-server principal y ayudante; Fragua sigue funcionando"
+                  onClick={onStopAll}
+                >
+                  Parar servicio
+                </button>
               </>
             )}
             <button className="btn ghost" onClick={() => setShowLogs((v) => !v)}>
@@ -242,6 +496,11 @@ export function ModelsPanel({
               {analyzing ? "Analizando…" : "Analizar hardware"}
             </button>
           </div>
+          <p className="muted small">
+            <strong>Detener modelo</strong> saca el modelo de la VRAM pero deja Fragua y el
+            ayudante en marcha. <strong>Parar servicio</strong> detiene el modelo principal y
+            el ayudante; Fragua sigue funcionando.
+          </p>
           <p className="muted small">
             En GTX 10xx, <code>vulkan</code> suele ser más estable que <code>cuda</code>.
           </p>
@@ -253,10 +512,28 @@ export function ModelsPanel({
         <div className={`runtime-card helper-card state-${helper?.state ?? "idle"}`}>
           <div className="row">
             <strong>Ayudante (RAM)</strong>
-            <span className="pill">{helper?.state ?? "idle"}</span>
+            <span className={`pill ${helperPillTone}`}>
+              {helper?.state === "ready"
+                ? "en línea"
+                : helper?.state === "loading"
+                  ? "cargando…"
+                  : helper?.state === "error"
+                    ? "error"
+                    : "detenido"}
+            </span>
           </div>
           {helper?.modelId && <div className="muted small">modelo: {helper.modelId}</div>}
           {helper?.baseURL && <div className="muted small">endpoint: {helper.baseURL}</div>}
+          {helper?.state === "loading" && (
+            <div className="loading-banner">
+              <span className="spinner" aria-hidden="true" />
+              <span>
+                Cargando <strong>{helper.modelLabel ?? helper.modelId ?? "modelo"}</strong>{" "}
+                en RAM…
+                {helper.startedAt ? ` (${formatElapsed(helper.startedAt, now)})` : ""}
+              </span>
+            </div>
+          )}
           {helper?.error && <div className="error-text small">{helper.error}</div>}
           <p className="muted small">
             Corre en CPU con <code>-ngl 0 --threads</code>, sin visión ni herramientas.
@@ -336,9 +613,13 @@ export function ModelsPanel({
                 >
                   Guardar y cargar en RAM
                 </button>
-                {(helper?.state === "ready" || helper?.state === "loading") && (
-                  <button className="btn small danger" onClick={onUnloadHelper}>
-                    Detener
+                {helper && isServiceBusy(helper) && (
+                  <button
+                    className="btn small danger"
+                    disabled={installActive}
+                    onClick={onUnloadHelper}
+                  >
+                    {helper.state === "loading" ? "Cancelar carga" : "Detener"}
                   </button>
                 )}
               </>
@@ -390,6 +671,8 @@ export function ModelsPanel({
           {models.map((m) => {
             const loadedGpu = runtime?.state === "ready" && runtime.modelId === m.id;
             const loadedRam = helper?.state === "ready" && helper.modelId === m.id;
+            const loadingGpu = runtime?.state === "loading" && runtime.modelId === m.id;
+            const loadingRam = helper?.state === "loading" && helper.modelId === m.id;
             const progress = m.progress ?? 0;
             const pct =
               progress > 0 && progress < 0.1
@@ -404,6 +687,8 @@ export function ModelsPanel({
                     {m.vision && <span className="pill ok">visión</span>}
                     {loadedGpu && <span className="pill ok">GPU</span>}
                     {loadedRam && <span className="pill ok">RAM</span>}
+                    {loadingGpu && <span className="pill warn">cargando GPU…</span>}
+                    {loadingRam && <span className="pill warn">cargando RAM…</span>}
                     {fit && (
                       <span
                         className={`pill ${
@@ -469,14 +754,27 @@ export function ModelsPanel({
                       <span className="pill">no encontrado</span>
                     ) : m.downloaded ? (
                       <>
-                        {!loadedGpu && (
-                          <button className="btn small" onClick={() => onLoad(m.id)}>
+                        {!loadedGpu && !loadingGpu && (
+                          <button
+                            className="btn small"
+                            disabled={
+                              installActive ||
+                              runtime?.state === "loading" ||
+                              helper?.state === "loading"
+                            }
+                            onClick={() => onLoad(m.id)}
+                          >
                             Cargar GPU
                           </button>
                         )}
-                        {!loadedRam && (
+                        {!loadedRam && !loadingRam && (
                           <button
                             className="btn small"
+                            disabled={
+                              installActive ||
+                              helper?.state === "loading" ||
+                              runtime?.state === "loading"
+                            }
                             onClick={() => onLoadHelper({ modelId: m.id })}
                           >
                             Cargar RAM

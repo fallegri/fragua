@@ -52,6 +52,48 @@ export interface HardwareReport {
   headline: string;
 }
 
+/** Uso en vivo de la GPU (vía `nvidia-smi`). */
+export interface GpuUsage {
+  name?: string;
+  usedBytes: number;
+  totalBytes: number;
+  temperatureC?: number;
+  utilizationPct?: number;
+  source: "nvidia-smi";
+}
+
+/** Lee uso/total de VRAM, temperatura y utilización de la GPU; `null` si no hay `nvidia-smi`. */
+export async function readGpuUsage(timeoutMs = 4000): Promise<GpuUsage | null> {
+  const out = await run(
+    "nvidia-smi",
+    [
+      "--query-gpu=name,memory.used,memory.total,temperature.gpu,utilization.gpu",
+      "--format=csv,noheader,nounits",
+    ],
+    timeoutMs,
+  );
+  for (const line of out.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split(",").map((part) => part.trim());
+    if (parts.length < 3) continue;
+    const used = Number(parts[1]);
+    const total = Number(parts[2]);
+    if (!Number.isFinite(used) || !Number.isFinite(total) || total <= 0) continue;
+    const temp = parts[3] !== undefined && parts[3] !== "" ? Number(parts[3]) : NaN;
+    const util = parts[4] !== undefined && parts[4] !== "" ? Number(parts[4]) : NaN;
+    return {
+      ...(parts[0] ? { name: parts[0] } : {}),
+      usedBytes: used * MiB,
+      totalBytes: total * MiB,
+      ...(Number.isFinite(temp) ? { temperatureC: temp } : {}),
+      ...(Number.isFinite(util) ? { utilizationPct: util } : {}),
+      source: "nvidia-smi",
+    };
+  }
+  return null;
+}
+
 function run(file: string, args: string[], timeoutMs: number): Promise<string> {
   return new Promise((resolve) => {
     let out = "";

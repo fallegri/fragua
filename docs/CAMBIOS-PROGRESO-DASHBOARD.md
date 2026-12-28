@@ -98,8 +98,18 @@ estructura en esta fase: no hay claves nuevas obligatorias.
 | Fecha | Cambio | Verificación |
 |---|---|---|
 | 2026-12-27 | Punto de rollback `rollback-f3.8-progreso-dashboard` y creación de este documento | Tag anotado sobre `fed3d1a`; `git show rollback-f3.8-progreso-dashboard` |
-| 2026-12-27 | Implementación F3.8 en curso | Pendiente de cierre |
+| 2026-12-27 | Implementación F3.8: progreso/SSE/reinicio de modelos al actualizar llama.cpp, dashboard 2×2 (modelo, contexto, VRAM, uptime/PID), aviso de carga y botones Detener modelo / Parar servicio | `npm.cmd run check` y `npm.cmd run build:web` en verde (ver detalle abajo) |
 
 ### Verificación de cierre (F3.8)
 
-- Pendiente de ejecutar `npm.cmd run check` y `npm.cmd run build:web`.
+- `npm.cmd run check` en verde:
+  - `smoke:runtime`: metadatos `pid`/`context`/`ngl`/`startedAt` en `loading`,
+    evento de estado y cancelación a `idle`.
+  - `smoke:models`: `installLlama` simulado con progreso por SSE, `409` para
+    doble instalación y carga durante instalación, parada/reinicio de principal
+    y ayudante con el mismo modelo/configuración, `POST /api/models/stop`,
+    permisos y `GET /api/gpu`.
+  - `smoke:security`: `POST /api/models/stop` prohibido para miembros (403).
+- `npm.cmd run build:web` en verde.
+- Comprobación real: `GET /api/gpu` devolvió la GTX 1070 con VRAM usada/total,
+  temperatura y utilización en el equipo de pruebas.

@@ -33,8 +33,18 @@ export type RuntimeState = "idle" | "loading" | "ready" | "error";
 export interface RuntimeStatus {
   state: RuntimeState;
   modelId?: string;
+  /** Nombre visible del modelo (label) y ruta del GGUF cargado. */
+  modelLabel?: string;
+  modelFile?: string;
   port?: number;
   baseURL?: string;
+  /** PID del proceso `llama-server` mientras está vivo. */
+  pid?: number;
+  /** ISO de inicio de la carga actual (para uptime). */
+  startedAt?: string;
+  context?: number;
+  ngl?: number;
+  threads?: number;
   error?: string;
   log: string[];
 }

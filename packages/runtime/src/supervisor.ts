@@ -13,6 +13,8 @@ export interface SupervisorOptions {
   ngl?: number;
   context?: number;
   onLog?: (line: string) => void;
+  /** Avisa de cada cambio de estado (loading, ready, error, idle). */
+  onStatus?: (status: RuntimeStatus) => void;
 }
 
 export interface LlamaArgsOptions {
@@ -112,20 +114,39 @@ export class LlamaSupervisor {
     }
 
     const port = await findFreePort(loadOpts.port ?? this.opts.port ?? 8123);
+    const context = loadOpts.context || model.context || this.opts.context || 8192;
+    const ngl = loadOpts.ngl ?? this.opts.ngl ?? 99;
+    const threads =
+      loadOpts.threads !== undefined && Number.isFinite(loadOpts.threads) && loadOpts.threads > 0
+        ? loadOpts.threads
+        : undefined;
     const args = buildLlamaArgs({
       model: file,
       mmproj,
       port,
-      context: loadOpts.context || model.context || this.opts.context || 8192,
-      ngl: loadOpts.ngl ?? this.opts.ngl ?? 99,
-      threads: loadOpts.threads,
+      context,
+      ngl,
+      threads,
     });
-
-    this.status = { state: "loading", modelId: model.id, port, log: [] };
-    this.log(`$ ${binary} ${args.join(" ")}`);
 
     const child = spawn(binary, args, { windowsHide: true });
     this.child = child;
+    this.status = {
+      state: "loading",
+      modelId: model.id,
+      modelLabel: model.label,
+      modelFile: file,
+      port,
+      pid: child.pid,
+      startedAt: new Date().toISOString(),
+      context,
+      ngl,
+      ...(threads !== undefined ? { threads } : {}),
+      log: [],
+    };
+    this.emitStatus();
+    this.log(`$ ${binary} ${args.join(" ")}`);
+
     const forward = (chunk: Buffer) => {
       for (const line of chunk.toString("utf8").split(/\r?\n/)) this.log(line);
     };
@@ -138,6 +159,7 @@ export class LlamaSupervisor {
           state: "error",
           error: `llama-server terminó (código ${code ?? "?"})`,
         };
+        this.emitStatus();
       }
     });
 
@@ -150,16 +172,23 @@ export class LlamaSupervisor {
         error: (err as Error).message,
         log: this.status.log,
       };
+      this.emitStatus();
       throw err;
     }
 
     this.status = {
+      ...this.status,
       state: "ready",
       modelId: model.id,
+      modelLabel: model.label,
+      modelFile: file,
       port,
       baseURL: `http://127.0.0.1:${port}/v1`,
+      context,
+      ngl,
       log: this.status.log,
     };
+    this.emitStatus();
     return this.status;
   }
 
@@ -171,6 +200,11 @@ export class LlamaSupervisor {
       await sleep(300);
     }
     this.status = { state: "idle", log: this.status.log };
+    this.emitStatus();
+  }
+
+  private emitStatus(): void {
+    this.opts.onStatus?.(this.status);
   }
 
   private log(line: string): void {

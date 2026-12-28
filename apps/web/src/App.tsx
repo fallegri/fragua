@@ -15,11 +15,13 @@ import type {
   AuthState,
   ChatAttachment,
   ChatMessage,
+  GpuUsage,
   HardwareReport,
   HelperConfig,
   HelperConfigPatch,
   Info,
   Item,
+  LlamaInstallState,
   LlamaUpdateInfo,
   LocalModel,
   Mode,
@@ -45,6 +47,8 @@ export default function App() {
   const [helper, setHelper] = useState<RuntimeStatus | null>(null);
   const [helperConfig, setHelperConfig] = useState<HelperConfig | null>(null);
   const [llamaUpdate, setLlamaUpdate] = useState<LlamaUpdateInfo | null>(null);
+  const [llamaInstall, setLlamaInstall] = useState<LlamaInstallState | null>(null);
+  const [gpuUsage, setGpuUsage] = useState<GpuUsage | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
   const [helperLogs, setHelperLogs] = useState<string[]>([]);
   const [streaming, setStreaming] = useState(false);
@@ -93,6 +97,7 @@ export default function App() {
     setHelper(res.helper);
     setHelperConfig(res.helperConfig);
     setLlamaUpdate(res.llamaUpdate ?? next.llamaUpdate ?? null);
+    setLlamaInstall(res.llamaInstall ?? next.llamaInstall ?? null);
     setInfo(next);
   }, []);
 
@@ -146,6 +151,7 @@ export default function App() {
         setHelper(i.helper);
         setHelperConfig(i.helperConfig);
         setLlamaUpdate(m.llamaUpdate ?? i.llamaUpdate ?? null);
+        setLlamaInstall(m.llamaInstall ?? i.llamaInstall ?? null);
         setModel((prev) => prev || i.defaultModel);
         setAllModels(m.models);
         setLocalModels(m.local);
@@ -190,12 +196,34 @@ export default function App() {
         setHelperLogs((prev) => [...prev.slice(-199), event.line]);
       } else if (event.type === "llama_update") {
         setLlamaUpdate(event.update);
+      } else if (event.type === "llama_install") {
+        setLlamaInstall(event.install);
       } else {
         setLogs((prev) => [...prev.slice(-199), event.line]);
       }
     };
     return () => source.close();
   }, [active, refreshModels]);
+
+  // Uso de GPU para el dashboard mientras el panel de modelos está abierto.
+  useEffect(() => {
+    if (!active || !showModels) return;
+    let cancelled = false;
+    const tick = async () => {
+      try {
+        const res = await api.gpu();
+        if (!cancelled) setGpuUsage(res.usage);
+      } catch {
+        if (!cancelled) setGpuUsage(null);
+      }
+    };
+    void tick();
+    const timer = window.setInterval(() => void tick(), 4000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [active, showModels]);
 
   useEffect(() => {
     if (!project) {
@@ -470,6 +498,28 @@ export default function App() {
     setPanelError(null);
     try {
       await api.installBinary(backend);
+      await refreshModels();
+    } catch (err) {
+      setPanelError((err as Error).message);
+      void refreshModels().catch(() => undefined);
+    }
+  };
+
+  const unloadModel = async () => {
+    setPanelError(null);
+    try {
+      await api.unloadModel();
+      await refreshModels();
+    } catch (err) {
+      setPanelError((err as Error).message);
+    }
+  };
+
+  const stopService = async () => {
+    setPanelError(null);
+    try {
+      await api.stopService();
+      await refreshModels();
     } catch (err) {
       setPanelError((err as Error).message);
     }
@@ -490,27 +540,32 @@ export default function App() {
     setPanelError(null);
     try {
       await api.loadModel(id);
-      setShowModels(false);
-
-      // `load` responde 202 y arranca en segundo plano: esperamos a que el
-      // runtime esté listo y entonces seleccionamos el modelo local. Sin esto
-      // el chat seguía usando el modelo anterior (p. ej. un ollama inexistente).
+      // El panel permanece abierto mostrando «Cargando …» mientras el runtime
+      // arranca en segundo plano; al quedar listo se selecciona el modelo.
       const ref = `local/${id}`;
       const deadline = Date.now() + 90_000;
+      let sawBusy = false;
       while (Date.now() < deadline) {
         const res = await api.models();
         setRuntime(res.runtime);
         setLocalModels(res.local);
         setAllModels(res.models);
-        if (res.runtime.state === "error") break;
+        setLlamaInstall(res.llamaInstall ?? null);
+        if (res.runtime.state === "loading") sawBusy = true;
+        if (res.runtime.state === "error") {
+          if (res.runtime.error) setPanelError(res.runtime.error);
+          break;
+        }
         if (res.runtime.state === "ready") {
           if (res.runtime.modelId === id) await changeModel(ref);
           break;
         }
+        if (sawBusy && res.runtime.state === "idle") break;
         await new Promise((resolve) => setTimeout(resolve, 1000));
       }
     } catch (err) {
       setPanelError((err as Error).message);
+      void refreshModels().catch(() => undefined);
     }
   };
 
@@ -693,9 +748,27 @@ export default function App() {
             {runtime?.state === "ready" && (
               <span className="pill ok small">GPU: {runtime.modelId}</span>
             )}
+            {runtime?.state === "loading" && (
+              <span className="pill warn small">GPU: cargando…</span>
+            )}
             {helper?.state === "ready" && (
               <span className="pill ok small">RAM: {helper.modelId}</span>
             )}
+            {helper?.state === "loading" && (
+              <span className="pill warn small">RAM: cargando…</span>
+            )}
+            {llamaInstall &&
+              ["resolving", "downloading", "extracting", "restarting"].includes(
+                llamaInstall.phase,
+              ) && (
+                <span className="pill warn small">
+                  llama.cpp:{" "}
+                  {llamaInstall.phase === "downloading" &&
+                  llamaInstall.progress !== undefined
+                    ? `${Math.round(llamaInstall.progress * 100)} %`
+                    : "actualizando…"}
+                </span>
+              )}
           </div>
 
           <div className="controls">
@@ -963,6 +1036,8 @@ export default function App() {
         helperConfig={helperConfig}
         helperLogs={helperLogs}
         llamaUpdate={llamaUpdate}
+        llamaInstall={llamaInstall}
+        gpuUsage={gpuUsage}
         binary={info?.binary ?? null}
         logs={logs}
         error={panelError}
@@ -996,7 +1071,8 @@ export default function App() {
             .catch((err) => setPanelError((err as Error).message));
         }}
         onLoad={(id) => void loadModel(id)}
-        onUnload={() => void api.unloadModel()}
+        onUnload={() => void unloadModel()}
+        onStopAll={() => void stopService()}
         onSaveHelperConfig={(patch) => void saveHelperConfig(patch)}
         onLoadHelper={(patch) => void loadHelperModel(patch)}
         onUnloadHelper={() => void unloadHelperModel()}

@@ -9,7 +9,7 @@ import {
   sha256File,
 } from "./download.js";
 import { mmprojFile, modelFile, ModelStore } from "./store.js";
-import type { LlamaUpdateInfo } from "./binary.js";
+import type { LlamaInstallState, LlamaUpdateInfo } from "./binary.js";
 import {
   LlamaSupervisor,
   probeToolCalling,
@@ -23,7 +23,8 @@ export type RuntimeEvent =
   | { type: "log"; line: string }
   | { type: "helper_status"; status: RuntimeStatus }
   | { type: "helper_log"; line: string }
-  | { type: "llama_update"; update: LlamaUpdateInfo };
+  | { type: "llama_update"; update: LlamaUpdateInfo }
+  | { type: "llama_install"; install: LlamaInstallState };
 
 export const DEFAULT_HELPER_CONTEXT = 4096;
 export const DEFAULT_HELPER_PORT = 8124;
@@ -48,6 +49,8 @@ export interface ManagerOptions {
   context?: number;
   /** Defaults del ayudante en RAM; se pueden sobrescribir en cada carga. */
   helper?: { port?: number; context?: number; threads?: number };
+  /** Para pruebas: construye el supervisor principal con las opciones dadas. */
+  createSupervisor?: (opts: SupervisorOptions) => LlamaSupervisor;
   /** Para pruebas: construye el supervisor del ayudante con las opciones dadas. */
   createHelperSupervisor?: (opts: SupervisorOptions) => LlamaSupervisor;
 }
@@ -62,17 +65,23 @@ export class RuntimeManager {
   private progress = new Map<string, number>();
   private helperBusy = false;
   private helperCancelRequested = false;
+  private primaryBusy = false;
+  private primaryCancelRequested = false;
 
   constructor(private readonly opts: ManagerOptions) {
     this.store = new ModelStore(opts.home);
-    this.supervisor = new LlamaSupervisor({
+    const mainOpts: SupervisorOptions = {
       home: opts.home,
       binaryPath: opts.binaryPath,
       port: opts.port,
       ngl: opts.ngl,
       context: opts.context,
       onLog: (line) => this.emit({ type: "log", line }),
-    });
+      onStatus: (status) => this.emit({ type: "status", status }),
+    };
+    this.supervisor = opts.createSupervisor
+      ? opts.createSupervisor(mainOpts)
+      : new LlamaSupervisor(mainOpts);
     const helperOpts: SupervisorOptions = {
       home: opts.home,
       binaryPath: opts.binaryPath,
@@ -80,6 +89,7 @@ export class RuntimeManager {
       ngl: 0,
       context: opts.helper?.context ?? DEFAULT_HELPER_CONTEXT,
       onLog: (line) => this.emit({ type: "helper_log", line }),
+      onStatus: (status) => this.emit({ type: "helper_status", status }),
     };
     this.helperSupervisor = opts.createHelperSupervisor
       ? opts.createHelperSupervisor(helperOpts)
@@ -457,10 +467,22 @@ export class RuntimeManager {
   async load(id: string): Promise<RuntimeStatus> {
     const model = this.get(id);
     if (!model) throw new Error(`Modelo desconocido: ${id}`);
+    if (!model.downloaded) throw new Error(`El modelo ${id} no está descargado`);
+    if (this.primaryBusy) throw new Error("Ya hay una carga en curso");
+    this.primaryBusy = true;
+    this.primaryCancelRequested = false;
     this.emit({ type: "status", status: this.supervisor.status });
+    const cancelToIdle = async (): Promise<RuntimeStatus> => {
+      await this.supervisor.unload();
+      this.supervisor.status = { state: "idle", log: this.supervisor.status.log };
+      this.emit({ type: "status", status: this.supervisor.status });
+      return this.supervisor.status;
+    };
     try {
       const status = await this.supervisor.load(model);
+      if (this.primaryCancelRequested) return await cancelToIdle();
       const probe = await probeToolCalling(status.baseURL!, model.id);
+      if (this.primaryCancelRequested) return await cancelToIdle();
       this.emit({
         type: "log",
         line: `probe: ${probe.ok ? "OK" : "fallo"} (${probe.ms} ms) — ${probe.detail}`,
@@ -468,12 +490,17 @@ export class RuntimeManager {
       this.emit({ type: "status", status: this.supervisor.status });
       return this.supervisor.status;
     } catch (err) {
+      if (this.primaryCancelRequested) return await cancelToIdle();
       this.emit({ type: "status", status: this.supervisor.status });
       throw err;
+    } finally {
+      this.primaryBusy = false;
+      this.primaryCancelRequested = false;
     }
   }
 
   async unload(): Promise<void> {
+    if (this.primaryBusy) this.primaryCancelRequested = true;
     await this.supervisor.unload();
     this.emit({ type: "status", status: this.supervisor.status });
   }

@@ -91,8 +91,15 @@ export interface LocalModel {
 export interface RuntimeStatus {
   state: "idle" | "loading" | "ready" | "error";
   modelId?: string;
+  modelLabel?: string;
+  modelFile?: string;
   port?: number;
   baseURL?: string;
+  pid?: number;
+  startedAt?: string;
+  context?: number;
+  ngl?: number;
+  threads?: number;
   error?: string;
   log: string[];
 }
@@ -132,6 +139,39 @@ export interface LlamaUpdateInfo {
   error?: string;
 }
 
+export type LlamaInstallStatePhase =
+  | "idle"
+  | "resolving"
+  | "downloading"
+  | "extracting"
+  | "restarting"
+  | "done"
+  | "error";
+
+export interface LlamaInstallState {
+  phase: LlamaInstallStatePhase;
+  version?: string;
+  backend?: string;
+  asset?: string;
+  received?: number;
+  total?: number;
+  progress?: number;
+  error?: string;
+  startedAt?: string;
+  finishedAt?: string;
+  restarted?: boolean;
+  restartError?: string;
+}
+
+export interface GpuUsage {
+  name?: string;
+  usedBytes: number;
+  totalBytes: number;
+  temperatureC?: number;
+  utilizationPct?: number;
+  source: "nvidia-smi";
+}
+
 export interface BrowseEntry {
   name: string;
   path: string;
@@ -159,7 +199,8 @@ export type RuntimeEvent =
   | { type: "log"; line: string }
   | { type: "helper_status"; status: RuntimeStatus }
   | { type: "helper_log"; line: string }
-  | { type: "llama_update"; update: LlamaUpdateInfo };
+  | { type: "llama_update"; update: LlamaUpdateInfo }
+  | { type: "llama_install"; install: LlamaInstallState };
 
 export interface Info {
   name: string;
@@ -171,6 +212,7 @@ export interface Info {
   helper: RuntimeStatus;
   helperConfig: HelperConfig;
   llamaUpdate: LlamaUpdateInfo;
+  llamaInstall: LlamaInstallState;
   binary: string | null;
 }
 

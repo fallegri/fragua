@@ -7,7 +7,11 @@ import {
   checkLlamaUpdate,
   isNewerLlamaBuild,
   type FetchLike,
+  type LlamaSupervisor,
   type LlamaUpdateInfo,
+  type LocalModel,
+  type RuntimeStatus,
+  type SupervisorOptions,
 } from "@fragua/runtime";
 
 const PORT = 7327;
@@ -169,6 +173,11 @@ const fakeBinary = path.join(
 );
 await mkdir(fakeBinaryDir, { recursive: true });
 await writeFile(fakeBinary, "fake-llama-server");
+const nextBinaryDir = path.join(home, "bin", "b2000-vulkan");
+const nextBinary = path.join(
+  nextBinaryDir,
+  process.platform === "win32" ? "llama-server.exe" : "llama-server",
+);
 
 await writeFile(
   path.join(home, "config.json"),
@@ -190,10 +199,79 @@ await writeFile(
 );
 
 let updateCalls = 0;
+let installCalls = 0;
+let beforeExtractCalls = 0;
+let releaseInstall: (() => void) | null = null;
 const { AppState } = await import("../apps/server/src/state.js");
 const { createApp } = await import("../apps/server/src/routes.js");
 
+class FakeSupervisor {
+  status: RuntimeStatus = { state: "idle", log: [] };
+  loadCalls = 0;
+  unloadCalls = 0;
+  lastOpts: Record<string, unknown> = {};
+  private binaryPath?: string;
+
+  constructor(
+    private readonly opts: SupervisorOptions,
+    private readonly mode: "main" | "helper",
+  ) {}
+
+  get running(): boolean {
+    return this.status.state === "ready" || this.status.state === "loading";
+  }
+
+  resolveBinary(): string {
+    return this.binaryPath ?? fakeBinary;
+  }
+
+  setBinaryPath(binaryPath?: string): void {
+    this.binaryPath = binaryPath;
+  }
+
+  async load(model: LocalModel, loadOpts: Record<string, unknown> = {}): Promise<RuntimeStatus> {
+    this.loadCalls++;
+    this.lastOpts = loadOpts;
+    this.status = {
+      state: "loading",
+      modelId: model.id,
+      modelLabel: model.label,
+      port: typeof loadOpts.port === "number" ? loadOpts.port : 8133,
+      pid: this.mode === "main" ? 5555 : 5556,
+      startedAt: new Date().toISOString(),
+      context: typeof loadOpts.context === "number" ? loadOpts.context : model.context,
+      ngl: this.mode === "main" ? 99 : 0,
+      log: [],
+    };
+    this.opts.onStatus?.(this.status);
+    this.status = {
+      ...this.status,
+      state: "ready",
+      baseURL: "http://127.0.0.1:1/v1",
+    };
+    this.opts.onStatus?.(this.status);
+    return this.status;
+  }
+
+  async unload(): Promise<void> {
+    this.unloadCalls++;
+    this.status = { state: "idle", log: this.status.log };
+    this.opts.onStatus?.(this.status);
+  }
+}
+
+let fakeMain: FakeSupervisor | undefined;
+let fakeHelper: FakeSupervisor | undefined;
+
 const state = new AppState({
+  createSupervisor: (opts) => {
+    fakeMain = new FakeSupervisor(opts, "main");
+    return fakeMain as unknown as LlamaSupervisor;
+  },
+  createHelperSupervisor: (opts) => {
+    fakeHelper = new FakeSupervisor(opts, "helper");
+    return fakeHelper as unknown as LlamaSupervisor;
+  },
   checkLlamaUpdate: async (binaryPath): Promise<LlamaUpdateInfo> => {
     updateCalls++;
     await new Promise((resolve) => setTimeout(resolve, 30));
@@ -207,6 +285,15 @@ const state = new AppState({
       };
     }
     const installed = buildFromBinaryPath(binaryPath);
+    if (installed === "b2000") {
+      return {
+        status: "up-to-date",
+        installed,
+        latest: "b2000",
+        updateAvailable: false,
+        checkedAt: new Date().toISOString(),
+      };
+    }
     return {
       status: "available",
       installed,
@@ -214,6 +301,42 @@ const state = new AppState({
       updateAvailable: true,
       checkedAt: new Date().toISOString(),
     };
+  },
+  installLlama: async (_home, backend, onLog, options) => {
+    installCalls++;
+    options.onProgress?.({ phase: "resolving", backend });
+    options.onProgress?.({
+      phase: "downloading",
+      backend,
+      version: "b2000",
+      asset: "llama-b2000-bin.zip",
+      received: 40,
+      total: 100,
+      progress: 0.4,
+    });
+    onLog("fake: descargando llama.cpp");
+    await new Promise<void>((resolve) => {
+      releaseInstall = resolve;
+    });
+    options.onProgress?.({
+      phase: "extracting",
+      backend,
+      version: "b2000",
+      asset: "llama-b2000-bin.zip",
+      progress: 1,
+    });
+    await options.beforeExtract?.();
+    beforeExtractCalls++;
+    await mkdir(nextBinaryDir, { recursive: true });
+    await writeFile(nextBinary, "fake-llama-server-b2000");
+    options.onProgress?.({
+      phase: "done",
+      backend,
+      version: "b2000",
+      asset: "llama-b2000-bin.zip",
+      progress: 1,
+    });
+    return nextBinary;
   },
 });
 const app = createApp(state);
@@ -464,6 +587,211 @@ try {
       typeof homeListing.body.path === "string" &&
       Array.isArray(homeListing.body.roots),
     `${homeListing.status} ${JSON.stringify(homeListing.body.error ?? homeListing.body.path)}`,
+  );
+
+  // --- estado de GPU (solo lectura) -----------------------------------------
+  const gpuRes = await req(member.cookie, "GET", "/api/gpu");
+  check(
+    "member lee GET /api/gpu con usage (o null si no hay nvidia-smi)",
+    gpuRes.status === 200 && "usage" in gpuRes.body,
+    JSON.stringify(gpuRes.body).slice(0, 140),
+  );
+
+  // --- permisos y parada del servicio ---------------------------------------
+  const memberStop = await req(member.cookie, "POST", "/api/models/stop");
+  check("member no puede parar el servicio (403)", memberStop.status === 403, String(memberStop.status));
+  const anonStop = await req("", "POST", "/api/models/stop");
+  check("sin sesión no puede parar el servicio (401)", anonStop.status === 401, String(anonStop.status));
+  const ownerStop = await req(owner.cookie, "POST", "/api/models/stop");
+  check(
+    "owner para el servicio (200)",
+    ownerStop.status === 200 && ownerStop.body.ok === true,
+    JSON.stringify(ownerStop.body),
+  );
+  const afterStop = await req(owner.cookie, "GET", "/api/models");
+  check(
+    "parar servicio deja principal y ayudante idle",
+    afterStop.body.runtime?.state === "idle" && afterStop.body.helper?.state === "idle",
+    JSON.stringify({ runtime: afterStop.body.runtime?.state, helper: afterStop.body.helper?.state }),
+  );
+
+  // --- modelos activos antes de actualizar: se detienen y se reinician -------
+  const activeFile = path.join(workspace, "modelo-activo.gguf");
+  await writeFile(activeFile, "GGUF-modelo-activo");
+  const importedRes = await req(owner.cookie, "POST", "/api/models/import", {
+    path: activeFile,
+    label: "Modelo activo",
+  });
+  const importedId = String(importedRes.body.model?.id ?? "");
+  check(
+    "importar GGUF para probar el reinicio tras actualizar",
+    importedRes.status === 200 && Boolean(importedId),
+    JSON.stringify(importedRes.body),
+  );
+  const loadMainRes = await req(owner.cookie, "POST", `/api/models/${importedId}/load`);
+  check("cargar principal antes de actualizar (202)", loadMainRes.status === 202, String(loadMainRes.status));
+  const waitReady = async (key: "runtime" | "helper") => {
+    const until = Date.now() + 3000;
+    while (Date.now() < until) {
+      const res = await req(owner.cookie, "GET", "/api/models");
+      if (res.body[key]?.state === "ready") return true;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    return false;
+  };
+  check("principal listo antes de actualizar", await waitReady("runtime"));
+  const helperSave = await req(owner.cookie, "PUT", "/api/models/helper/config", {
+    modelId: importedId,
+    context: 2048,
+    threads: 1,
+    port: 8125,
+    autostart: false,
+  });
+  const loadHelperRes = await req(owner.cookie, "POST", "/api/models/helper/load");
+  check(
+    "ayudante configurado y cargado antes de actualizar",
+    helperSave.status === 200 && loadHelperRes.status === 202 && (await waitReady("helper")),
+    `${helperSave.status}/${loadHelperRes.status}`,
+  );
+
+  // --- instalación/actualización con progreso y SSE -------------------------
+  const mainLoadsBefore = fakeMain?.loadCalls ?? 0;
+  const mainUnloadsBefore = fakeMain?.unloadCalls ?? 0;
+  const helperLoadsBefore = fakeHelper?.loadCalls ?? 0;
+  const helperUnloadsBefore = fakeHelper?.unloadCalls ?? 0;
+  const installSse = openModelEvents(owner.cookie);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  const installStart = await req(owner.cookie, "POST", "/api/models/binary/install", {
+    backend: "vulkan",
+  });
+  check(
+    "owner inicia instalación (202 started)",
+    installStart.status === 202 && installStart.body.started === true,
+    JSON.stringify(installStart),
+  );
+  const during = await req(admin.cookie, "GET", "/api/models");
+  check(
+    "durante la instalación /api/models expone fase downloading y progreso",
+    during.body.llamaInstall?.phase === "downloading" &&
+      during.body.llamaInstall?.progress === 0.4 &&
+      during.body.llamaInstall?.received === 40 &&
+      during.body.llamaInstall?.total === 100 &&
+      during.body.llamaInstall?.version === "b2000",
+    JSON.stringify(during.body.llamaInstall ?? null),
+  );
+  const infoDuring = await req(member.cookie, "GET", "/api/info");
+  check(
+    "durante la instalación /api/info expone llamaInstall",
+    infoDuring.body.llamaInstall?.phase === "downloading" &&
+      infoDuring.body.llamaInstall?.progress === 0.4,
+    JSON.stringify(infoDuring.body.llamaInstall ?? null),
+  );
+  const duplicateInstall = await req(owner.cookie, "POST", "/api/models/binary/install", {
+    backend: "vulkan",
+  });
+  check(
+    "segunda instalación simultánea devuelve 409",
+    duplicateInstall.status === 409 && typeof duplicateInstall.body.error === "string",
+    `${duplicateInstall.status} ${JSON.stringify(duplicateInstall.body)}`,
+  );
+  const loadDuring = await req(owner.cookie, "POST", "/api/models/mock/load");
+  check(
+    "cargar modelo durante la instalación devuelve 409",
+    loadDuring.status === 409 && typeof loadDuring.body.error === "string",
+    `${loadDuring.status} ${JSON.stringify(loadDuring.body)}`,
+  );
+
+  releaseInstall?.();
+  const deadline = Date.now() + 4000;
+  let finalInstall: Record<string, any> = {};
+  while (Date.now() < deadline) {
+    const res = await req(owner.cookie, "GET", "/api/info");
+    finalInstall = res.body;
+    if (finalInstall.llamaInstall?.phase === "done" || finalInstall.llamaInstall?.phase === "error") {
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  }
+  check(
+    "instalación termina en done con versión, backend y modelos reiniciados",
+    finalInstall.llamaInstall?.phase === "done" &&
+      finalInstall.llamaInstall?.version === "b2000" &&
+      finalInstall.llamaInstall?.backend === "vulkan" &&
+      finalInstall.llamaInstall?.progress === 1 &&
+      finalInstall.llamaInstall?.restarted === true,
+    JSON.stringify(finalInstall.llamaInstall ?? null),
+  );
+  const afterRestart = await req(owner.cookie, "GET", "/api/models");
+  check(
+    "tras actualizar se recargan principal y ayudante con el mismo modelo",
+    afterRestart.body.runtime?.state === "ready" &&
+      afterRestart.body.runtime?.modelId === importedId &&
+      afterRestart.body.helper?.state === "ready" &&
+      afterRestart.body.helper?.modelId === importedId &&
+      fakeMain?.unloadCalls === mainUnloadsBefore + 1 &&
+      fakeMain?.loadCalls === mainLoadsBefore + 1 &&
+      fakeHelper?.unloadCalls === helperUnloadsBefore + 1 &&
+      fakeHelper?.loadCalls === helperLoadsBefore + 1,
+    JSON.stringify({
+      runtime: afterRestart.body.runtime,
+      helper: afterRestart.body.helper,
+      main: { loads: fakeMain?.loadCalls, unloads: fakeMain?.unloadCalls },
+      helperFake: { loads: fakeHelper?.loadCalls, unloads: fakeHelper?.unloadCalls },
+    }),
+  );
+  check(
+    "el ayudante se reinicia con su contexto/puerto configurados",
+    fakeHelper?.lastOpts.context === 2048 &&
+      fakeHelper?.lastOpts.port === 8125 &&
+      fakeHelper?.lastOpts.threads === 1,
+    JSON.stringify(fakeHelper?.lastOpts ?? null),
+  );
+  check(
+    "instalación detiene modelos antes de extraer y actualiza binario/config",
+    beforeExtractCalls === 1 &&
+      state.config.local.llamaServerPath === nextBinary &&
+      finalInstall.binary === nextBinary,
+    JSON.stringify({
+      beforeExtractCalls,
+      installCalls,
+      configPath: state.config.local.llamaServerPath,
+      binary: finalInstall.binary,
+    }),
+  );
+
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  await installSse.close();
+  const installEvents = installSse.events.filter((e) => e.type === "llama_install");
+  const phases = installEvents.map((e) => e.install?.phase).join(",");
+  check(
+    "SSE emite llama_install con fases resolving/downloading/extracting/restarting/done",
+    ["resolving", "downloading", "extracting", "restarting", "done"].every((phase) =>
+      installEvents.some((e) => e.install?.phase === phase),
+    ),
+    phases,
+  );
+  check(
+    "SSE incluye progreso de descarga (40 de 100)",
+    installEvents.some(
+      (e) =>
+        e.install?.phase === "downloading" &&
+        e.install?.progress === 0.4 &&
+        e.install?.received === 40 &&
+        e.install?.total === 100,
+    ),
+  );
+  const updateDeadline = Date.now() + 2000;
+  let afterInstallUpdate: Record<string, any> = {};
+  while (Date.now() < updateDeadline) {
+    const res = await req(owner.cookie, "GET", "/api/info");
+    afterInstallUpdate = res.body.llamaUpdate ?? {};
+    if (afterInstallUpdate.installed === "b2000") break;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  }
+  check(
+    "tras instalar se recompueba la actualización con el build b2000",
+    afterInstallUpdate.installed === "b2000" && afterInstallUpdate.status === "up-to-date",
+    JSON.stringify(afterInstallUpdate),
   );
 } finally {
   await state.runtime.unloadAll().catch(() => undefined);
