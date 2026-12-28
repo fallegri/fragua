@@ -409,6 +409,24 @@ Archivos principales:
     - `scripts/smoke-projects.ts`: miembro escribe/lee/adjunta en el chat del
       owner, no borra su tarea; no miembro y chats privados siguen aislados.
 
+  - F3.10 (endpoint LAN de modelos locales):
+    - `packages/runtime/src/network.ts`: detección de la IPv4 de LAN con
+      `os.networkInterfaces()` (prioriza RFC 1918 físicas y evita interfaces
+      virtuales), override `FRAGUA_LAN_IP`/`CODEAI_LAN_IP` y `off` para
+      desactivar; `endpointForPort()` separa `baseURL` publicado (IP LAN,
+      `--host 0.0.0.0`) de `localURL` interno (`127.0.0.1`).
+    - `packages/runtime/src/supervisor.ts`: `llama-server` escucha en `0.0.0.0`
+      cuando hay IP de LAN, publica `http://<IP>:<puerto>/v1` en `baseURL` y
+      guarda `http://127.0.0.1:<puerto>/v1` en `localURL`; el puerto libre se
+      comprueba en la misma interfaz de escucha.
+    - `apps/server/src/state.ts`, `packages/core/src/tools/helper.ts`,
+      `packages/runtime/src/manager.ts`: el registro global y la tool
+      `ask_helper` usan `localURL` (loopback) para las llamadas internas del
+      servidor; la UI muestra `baseURL` con la IP de LAN.
+    - `scripts/smoke-runtime.ts` y `scripts/smoke-helper.ts`: pruebas de
+      detección de IP, override/off, endpoint publicado vs loopback y uso de
+      `localURL` por el servidor.
+
 Notas de comportamiento:
 
 - El PDF se procesa **una vez al subirlo**: texto en `<archivo>.pdf.txt`,

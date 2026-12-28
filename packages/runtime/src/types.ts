@@ -37,7 +37,10 @@ export interface RuntimeStatus {
   modelLabel?: string;
   modelFile?: string;
   port?: number;
+  /** Endpoint publicado: usa la IP de LAN detectada (para otros equipos). */
   baseURL?: string;
+  /** Endpoint loopback interno (`http://127.0.0.1:<port>/v1`) para el servidor. */
+  localURL?: string;
   /** PID del proceso `llama-server` mientras está vivo. */
   pid?: number;
   /** ISO de inicio de la carga actual (para uptime). */

@@ -75,6 +75,7 @@ primera vez.
 | `FRAGUA_MODEL` | modelo por defecto | `CODEAI_MODEL` |
 | `FRAGUA_LLAMA_SERVER` | ruta a `llama-server` | `CODEAI_LLAMA_SERVER` |
 | `FRAGUA_UPDATE_CHECK` | `off` desactiva la búsqueda de actualización de llama.cpp al iniciar | `CODEAI_UPDATE_CHECK` |
+| `FRAGUA_LAN_IP` | IP que se publica en los endpoints de modelos locales; `off` publica solo en loopback | `CODEAI_LAN_IP` |
 
 ## Configuración
 
@@ -119,6 +120,19 @@ primera vez.
    permite **Cancelar**; al reanudar continúa desde el byte donde se quedó.
 3. Pulsa **Cargar**. El modelo aparece como `local/<id>` y el agente lo usa
    como cualquier otro.
+
+Al cargar un modelo local (principal o ayudante), Fragua detecta la IPv4 de
+LAN del servidor (con `os.networkInterfaces()`, sin lanzar `ipconfig`/`ifconfig`;
+prioriza redes privadas y evita adaptadores virtuales como WSL, Docker o
+Hyper-V) y **publica el endpoint con esa IP**: `llama-server` escucha en
+`0.0.0.0` y la tarjeta muestra `http://<IP-del-servidor>:<puerto>/v1`. Así otros
+equipos de la LAN pueden usar ese endpoint (p. ej. en **Mi IA → Añadir
+endpoint**). El propio servidor sigue llamando a `127.0.0.1` internamente. Si
+la IP asignada cambia, recarga el modelo (o reinicia Fragua) para republicarlo.
+Para forzar una IP: `FRAGUA_LAN_IP=192.168.1.50`; para no publicar en LAN:
+`FRAGUA_LAN_IP=off` (solo loopback). El endpoint no lleva clave: úsalo solo en
+una red privada de confianza y permite el puerto en el firewall solo para el
+perfil privado.
 
 Al iniciar el servidor se comprueba en segundo plano (si hay internet) si
 existe una versión más nueva de `llama.cpp`; el estado queda en la tarjeta
@@ -235,6 +249,7 @@ npm run build:web    # UI estática; el server la sirve en :7317
 | F3.7 · Actualización de llama.cpp al iniciar + buscador de GGUF | ✅ |
 | F3.8 · Progreso de actualización + dashboard + detener/parar servicio | ✅ |
 | F3.9 · Chat compartido por proyecto (miembros ven y escriben en la misma sesión) | ✅ |
+| F3.10 · Endpoint de modelos locales publicado con la IP de LAN detectada | ✅ |
 
 ## Notas
 

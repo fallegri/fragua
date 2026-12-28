@@ -8,8 +8,16 @@ import {
   RuntimeManager,
   buildLlamaArgs,
   defaultHelperThreads,
+  detectLanAddress,
+  endpointForPort,
+  isLoopbackURL,
+  isPrivateIPv4,
+  listLanAddresses,
   mmprojFile,
   modelsDir,
+  pickLanAddress,
+  resolveLanIP,
+  type InterfaceMap,
   type LlamaSupervisor,
   type LocalModel,
   type RuntimeEvent,
@@ -75,6 +83,105 @@ try {
     threadsAt >= 0 && helperArgs[threadsAt + 1] === "4",
   );
   check("args ayudante: sin mmproj", !helperArgs.includes("--mmproj"));
+  check(
+    "args: por defecto escucha solo en loopback",
+    baseArgs[baseArgs.indexOf("--host") + 1] === "127.0.0.1",
+  );
+  const lanArgs = buildLlamaArgs({
+    model: "C:\\models\\qwen.gguf",
+    port: 8123,
+    context: 8192,
+    ngl: 99,
+    host: "0.0.0.0",
+  });
+  check(
+    "args: host explícito 0.0.0.0 para publicar en LAN",
+    lanArgs[lanArgs.indexOf("--host") + 1] === "0.0.0.0",
+  );
+
+  // --- detección de IP de LAN ---------------------------------------------
+  const ifaces = (
+    entries: Record<string, { address: string; internal?: boolean; family?: string }[]>,
+  ): InterfaceMap =>
+    Object.fromEntries(
+      Object.entries(entries).map(([name, list]) => [
+        name,
+        list.map((net) => ({
+          address: net.address,
+          netmask: "255.255.255.0",
+          family: net.family ?? "IPv4",
+          mac: "00:00:00:00:00:00",
+          internal: net.internal ?? false,
+          cidr: `${net.address}/24`,
+        })),
+      ]),
+    ) as unknown as InterfaceMap;
+  const mixed = ifaces({
+    "Loopback Pseudo-Interface 1": [{ address: "127.0.0.1", internal: true }],
+    "vEthernet (WSL)": [{ address: "172.24.16.1" }],
+    "vEthernet (Docker)": [{ address: "172.17.0.1" }],
+    "Wi-Fi": [{ address: "192.168.1.50" }],
+    Ethernet: [{ address: "169.254.10.20" }],
+  });
+  check(
+    "red: elige la IPv4 privada física y evita WSL/Docker/APIPA",
+    pickLanAddress(mixed) === "192.168.1.50",
+    String(pickLanAddress(mixed)),
+  );
+  check(
+    "red: lista IPv4 utilizables por preferencia sin duplicados",
+    JSON.stringify(listLanAddresses(mixed)) ===
+      JSON.stringify(["192.168.1.50", "172.24.16.1", "172.17.0.1"]),
+    JSON.stringify(listLanAddresses(mixed)),
+  );
+  const publicOnly = ifaces({ eth0: [{ address: "203.0.113.7" }] });
+  check(
+    "red: si solo hay IPv4 pública la usa como último recurso",
+    pickLanAddress(publicOnly) === "203.0.113.7",
+  );
+  check(
+    "red: sin IPv4 externa no publica IP",
+    pickLanAddress(ifaces({ lo: [{ address: "127.0.0.1", internal: true }] })) ===
+      undefined,
+  );
+  check("red: 192.168.x.x es privada", isPrivateIPv4("192.168.1.50"));
+  check("red: 172.16-31 es privada", isPrivateIPv4("172.20.1.1"));
+  check("red: 172.32 no es privada", !isPrivateIPv4("172.32.1.1"));
+  check(
+    "red: FRAGUA_LAN_IP fuerza una IP concreta",
+    resolveLanIP(undefined, { FRAGUA_LAN_IP: "10.0.0.9" }) === "10.0.0.9",
+  );
+  check(
+    "red: FRAGUA_LAN_IP=off desactiva la publicación LAN",
+    resolveLanIP(undefined, { FRAGUA_LAN_IP: "off" }) === undefined &&
+      detectLanAddress({ FRAGUA_LAN_IP: "off" }) === undefined,
+  );
+  check(
+    "red: FRAGUA_LAN_IP=127.0.0.1 no publica loopback (cae a detección)",
+    resolveLanIP(undefined, { FRAGUA_LAN_IP: "127.0.0.1" }) !== "127.0.0.1",
+  );
+  check(
+    "red: lanIp null desactiva aunque haya env",
+    resolveLanIP(null, { FRAGUA_LAN_IP: "10.0.0.9" }) === undefined,
+  );
+  const lanEndpoint = endpointForPort(8123, "192.168.1.50");
+  check(
+    "red: endpoint publicado usa la IP de LAN y loopback interno",
+    lanEndpoint.host === "0.0.0.0" &&
+      lanEndpoint.baseURL === "http://192.168.1.50:8123/v1" &&
+      lanEndpoint.localURL === "http://127.0.0.1:8123/v1" &&
+      !isLoopbackURL(lanEndpoint.baseURL) &&
+      isLoopbackURL(lanEndpoint.localURL),
+    JSON.stringify(lanEndpoint),
+  );
+  const localEndpoint = endpointForPort(8123);
+  check(
+    "red: sin IP de LAN el endpoint queda en loopback",
+    localEndpoint.host === "127.0.0.1" &&
+      localEndpoint.baseURL === localEndpoint.localURL &&
+      localEndpoint.baseURL === "http://127.0.0.1:8123/v1",
+    JSON.stringify(localEndpoint),
+  );
 
   // --- config del ayudante -------------------------------------------------
   const helperDefaults = defaultHelperConfig();

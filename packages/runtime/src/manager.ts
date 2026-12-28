@@ -481,7 +481,10 @@ export class RuntimeManager {
     try {
       const status = await this.supervisor.load(model);
       if (this.primaryCancelRequested) return await cancelToIdle();
-      const probe = await probeToolCalling(status.baseURL!, model.id);
+      const probe = await probeToolCalling(
+        status.localURL ?? status.baseURL!,
+        model.id,
+      );
       if (this.primaryCancelRequested) return await cancelToIdle();
       this.emit({
         type: "log",

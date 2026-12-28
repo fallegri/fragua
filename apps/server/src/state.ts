@@ -198,13 +198,15 @@ export class AppState {
   private registerLocal(status: {
     state: string;
     baseURL?: string;
+    localURL?: string;
     modelId?: string;
   }): void {
     this.registry.removeProvider("local");
-    if (status.state === "ready" && status.baseURL && status.modelId) {
+    const url = status.localURL ?? status.baseURL;
+    if (status.state === "ready" && url && status.modelId) {
       const model = this.runtime.get(status.modelId);
       this.registry.add(
-        new OpenAIProvider("local", status.baseURL, "local"),
+        new OpenAIProvider("local", url, "local"),
         [status.modelId],
         { local: true, vision: model?.vision === true },
       );
@@ -214,12 +216,14 @@ export class AppState {
   private registerHelper(status: {
     state: string;
     baseURL?: string;
+    localURL?: string;
     modelId?: string;
   }): void {
     this.registry.removeProvider("helper");
-    if (status.state === "ready" && status.baseURL && status.modelId) {
+    const url = status.localURL ?? status.baseURL;
+    if (status.state === "ready" && url && status.modelId) {
       this.registry.add(
-        new OpenAIProvider("helper", status.baseURL, "helper"),
+        new OpenAIProvider("helper", url, "helper"),
         [status.modelId],
         { vision: false, label: `${status.modelId} (RAM)` },
       );

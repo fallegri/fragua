@@ -193,7 +193,10 @@ class FakeHelperSupervisor {
       state: "ready",
       modelId: model.id,
       port: loadOpts.port,
-      baseURL: `http://127.0.0.1:${HELPER_LLM_PORT}/v1`,
+      // Endpoint "publicado" en LAN y endpoint loopback interno: el servidor
+      // debe usar `localURL` para hablar con el ayudante.
+      baseURL: `http://192.168.1.77:${HELPER_LLM_PORT}/v1`,
+      localURL: `http://127.0.0.1:${HELPER_LLM_PORT}/v1`,
       log: ["fake: listo"],
     };
     return this.status;
@@ -632,10 +635,12 @@ try {
 
   const readyInfo = await req(owner.cookie, "GET", "/api/info");
   check(
-    "info expone helper ready con endpoint",
+    "info expone helper ready con endpoint LAN y localURL",
     readyInfo.body.helper?.state === "ready" &&
       readyInfo.body.helper?.modelId === imported.id &&
       readyInfo.body.helper?.baseURL ===
+        `http://192.168.1.77:${HELPER_LLM_PORT}/v1` &&
+      readyInfo.body.helper?.localURL ===
         `http://127.0.0.1:${HELPER_LLM_PORT}/v1`,
     JSON.stringify(readyInfo.body.helper),
   );

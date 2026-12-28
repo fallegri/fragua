@@ -6,6 +6,8 @@ export interface HelperToolStatus {
   state: string;
   modelId?: string;
   baseURL?: string;
+  /** Endpoint loopback interno; el servidor lo prefiere a la URL publicada. */
+  localURL?: string;
 }
 
 const SYSTEM =
@@ -43,7 +45,8 @@ export function createAskHelperTool(getStatus: () => HelperToolStatus): ToolDef 
       const prompt = str(args, "prompt").trim();
       if (!prompt) throw new Error("El prompt para el ayudante no puede estar vacío");
       const status = getStatus();
-      if (status.state !== "ready" || !status.baseURL || !status.modelId) {
+      const endpoint = status.localURL ?? status.baseURL;
+      if (status.state !== "ready" || !endpoint || !status.modelId) {
         throw new Error(
           status.state === "loading"
             ? "El ayudante en RAM todavía se está cargando."
@@ -63,7 +66,7 @@ export function createAskHelperTool(getStatus: () => HelperToolStatus): ToolDef 
       if (ctx.signal.aborted) onAbort();
 
       try {
-        const res = await fetch(`${status.baseURL}/chat/completions`, {
+        const res = await fetch(`${endpoint}/chat/completions`, {
           method: "POST",
           headers: { "content-type": "application/json" },
           signal: controller.signal,

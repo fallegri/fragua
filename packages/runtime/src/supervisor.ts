@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { findFile } from "./binary.js";
+import { endpointForPort, resolveLanIP } from "./network.js";
 import { mmprojFile, modelFile } from "./store.js";
 import type { LocalModel, RuntimeStatus } from "./types.js";
 
@@ -15,6 +16,12 @@ export interface SupervisorOptions {
   onLog?: (line: string) => void;
   /** Avisa de cada cambio de estado (loading, ready, error, idle). */
   onStatus?: (status: RuntimeStatus) => void;
+  /**
+   * IP de LAN publicada en el endpoint. Si se omite se detecta sola
+   * (`os.networkInterfaces()`); `null` desactiva la publicación y deja solo
+   * loopback.
+   */
+  lanIp?: string | null;
 }
 
 export interface LlamaArgsOptions {
@@ -27,6 +34,8 @@ export interface LlamaArgsOptions {
   ngl: number;
   /** Hilos de CPU (`--threads`); si se omite, decide llama.cpp. */
   threads?: number;
+  /** Interfaz de escucha (`--host`); por defecto solo loopback. */
+  host?: string;
 }
 
 /** Opciones de carga de un supervisor (el principal y el ayudante las usan). */
@@ -47,7 +56,7 @@ export function buildLlamaArgs(opts: LlamaArgsOptions): string[] {
     "--model",
     opts.model,
     "--host",
-    "127.0.0.1",
+    opts.host ?? "127.0.0.1",
     "--port",
     String(opts.port),
     "--jinja",
@@ -113,13 +122,20 @@ export class LlamaSupervisor {
       );
     }
 
-    const port = await findFreePort(loadOpts.port ?? this.opts.port ?? 8123);
     const context = loadOpts.context || model.context || this.opts.context || 8192;
     const ngl = loadOpts.ngl ?? this.opts.ngl ?? 99;
     const threads =
       loadOpts.threads !== undefined && Number.isFinite(loadOpts.threads) && loadOpts.threads > 0
         ? loadOpts.threads
         : undefined;
+    // Publicamos el endpoint con la IP de LAN del servidor para que otros
+    // equipos puedan usarlo; el propio servidor sigue hablando por loopback.
+    const lanIp = resolveLanIP(this.opts.lanIp);
+    const port = await findFreePort(
+      loadOpts.port ?? this.opts.port ?? 8123,
+      lanIp ? "0.0.0.0" : "127.0.0.1",
+    );
+    const { host, baseURL, localURL } = endpointForPort(port, lanIp);
     const args = buildLlamaArgs({
       model: file,
       mmproj,
@@ -127,6 +143,7 @@ export class LlamaSupervisor {
       context,
       ngl,
       threads,
+      host,
     });
 
     const child = spawn(binary, args, { windowsHide: true });
@@ -183,7 +200,8 @@ export class LlamaSupervisor {
       modelLabel: model.label,
       modelFile: file,
       port,
-      baseURL: `http://127.0.0.1:${port}/v1`,
+      baseURL,
+      localURL,
       context,
       ngl,
       log: this.status.log,
@@ -260,19 +278,22 @@ export async function probeToolCalling(
   }
 }
 
-export async function findFreePort(start: number): Promise<number> {
+export async function findFreePort(
+  start: number,
+  host = "127.0.0.1",
+): Promise<number> {
   for (let port = start; port < start + 50; port++) {
-    if (await isFree(port)) return port;
+    if (await isFree(port, host)) return port;
   }
   throw new Error(`Sin puerto libre a partir de ${start}`);
 }
 
-function isFree(port: number): Promise<boolean> {
+function isFree(port: number, host: string): Promise<boolean> {
   return new Promise((resolve) => {
     const server = net.createServer();
     server.once("error", () => resolve(false));
     server.once("listening", () => server.close(() => resolve(true)));
-    server.listen(port, "127.0.0.1");
+    server.listen(port, host);
   });
 }
 

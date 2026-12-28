@@ -96,6 +96,7 @@ export interface RuntimeStatus {
   modelFile?: string;
   port?: number;
   baseURL?: string;
+  localURL?: string;
   pid?: number;
   startedAt?: string;
   context?: number;
