@@ -394,6 +394,21 @@ Archivos principales:
     - `scripts/smoke-runtime.ts`, `scripts/smoke-models.ts`,
       `scripts/smoke-security.ts`: cobertura nueva.
 
+  - F3.9 (chat compartido por proyecto):
+    - `apps/server/src/routes.ts`: los miembros de un proyecto pueden leer,
+      escribir (`POST /api/sessions/:id/chat`), adjuntar, cambiar modo/modelo
+      (`PATCH`) y aprobar/cancelar runs en las sesiones con `projectId` del
+      proyecto; borrar sigue reservado al dueño. `GET /api/sessions/:id`
+      devuelve `running`.
+    - `apps/web/src/App.tsx`: refresco periódico de proyectos/sesiones y de la
+      sesión compartida abierta (mensajes y ejecución en curso), selector de
+      modelo válido para cada miembro, aviso de «compartido» y bloqueo del
+      envío mientras otro miembro ejecuta.
+    - `apps/web/src/components/Sidebar.tsx`: marca de chat compartido y botón
+      de borrar solo en sesiones propias.
+    - `scripts/smoke-projects.ts`: miembro escribe/lee/adjunta en el chat del
+      owner, no borra su tarea; no miembro y chats privados siguen aislados.
+
 Notas de comportamiento:
 
 - El PDF se procesa **una vez al subirlo**: texto en `<archivo>.pdf.txt`,

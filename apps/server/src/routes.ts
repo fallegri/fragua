@@ -201,7 +201,11 @@ export function createApp(state: AppState) {
     return session.ownerId === null ? session : undefined;
   }
 
-  /** Sesión visible: propia, o tarea de un proyecto del que el usuario es miembro. */
+  /**
+   * Sesión visible y participable: propia, o chat de un proyecto del que el
+   * usuario es miembro (los chats con `projectId` son compartidos por el
+   * equipo: leer, escribir, adjuntar y aprobar/cancelar runs).
+   */
   function accessibleSession(c: Context<Env>, id: string) {
     const session = state.sessions.get(id);
     if (!session) return undefined;
@@ -2119,7 +2123,7 @@ export function createApp(state: AppState) {
     return c.json({ started: true }, 202);
   });
 
-  // --- Sesiones (cada usuario ve solo las suyas) ---------------------------
+  // --- Sesiones (propias + chats compartidos de proyectos) -----------------
 
   app.get("/api/sessions", (c) => {
     const user = c.get("user");
@@ -2193,12 +2197,13 @@ export function createApp(state: AppState) {
   app.get("/api/sessions/:id", (c) => {
     const session = accessibleSession(c, c.req.param("id"));
     if (!session) return c.json({ error: "no encontrada" }, 404);
-    return c.json({ session, messages: state.sessions.messages(session.id) });
+    const running = [...state.runs.values()].some((run) => run.sessionId === session.id);
+    return c.json({ session, messages: state.sessions.messages(session.id), running });
   });
 
   app.patch("/api/sessions/:id", async (c) => {
     const id = c.req.param("id");
-    const session = ownedSession(c, id);
+    const session = accessibleSession(c, id);
     if (!session) return c.json({ error: "no encontrada" }, 404);
     const body = (await c.req.json().catch(() => ({}))) as Partial<{
       title: string;
@@ -2230,7 +2235,7 @@ export function createApp(state: AppState) {
    * workspace a propósito: así el agente puede leerlos con read_file/bash.
    */
   app.post("/api/sessions/:id/attachments", async (c) => {
-    const session = ownedSession(c, c.req.param("id"));
+    const session = accessibleSession(c, c.req.param("id"));
     if (!session) return c.json({ error: "no encontrada" }, 404);
     const workspace = sessionWorkspace(session);
 
@@ -2413,7 +2418,7 @@ export function createApp(state: AppState) {
   }
 
   app.post("/api/sessions/:id/chat", async (c) => {
-    const session = ownedSession(c, c.req.param("id"));
+    const session = accessibleSession(c, c.req.param("id"));
     if (!session) return c.json({ error: "no encontrada" }, 404);
     if ([...state.runs.values()].some((r) => r.sessionId === session.id)) {
       return c.json({ error: "ya hay una ejecución en curso" }, 409);
@@ -2598,7 +2603,7 @@ export function createApp(state: AppState) {
 
   app.post("/api/runs/:runId/approve", async (c) => {
     const run = state.runs.get(c.req.param("runId"));
-    if (!run || !ownedSession(c, run.sessionId)) {
+    if (!run || !accessibleSession(c, run.sessionId)) {
       return c.json({ error: "run no encontrado" }, 404);
     }
     const body = (await c.req.json().catch(() => ({}))) as {
@@ -2612,7 +2617,7 @@ export function createApp(state: AppState) {
 
   app.post("/api/runs/:runId/cancel", (c) => {
     const run = state.runs.get(c.req.param("runId"));
-    if (!run || !ownedSession(c, run.sessionId)) {
+    if (!run || !accessibleSession(c, run.sessionId)) {
       return c.json({ error: "run no encontrado" }, 404);
     }
     run.cancel();

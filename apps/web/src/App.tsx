@@ -52,6 +52,7 @@ export default function App() {
   const [logs, setLogs] = useState<string[]>([]);
   const [helperLogs, setHelperLogs] = useState<string[]>([]);
   const [streaming, setStreaming] = useState(false);
+  const [sharedRunning, setSharedRunning] = useState(false);
   const [runId, setRunId] = useState<string | null>(null);
   const [approval, setApproval] = useState<{
     approvalId: string;
@@ -83,11 +84,66 @@ export default function App() {
   const [openingReview, setOpeningReview] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const currentIdRef = useRef<string | null>(null);
+  const streamingRef = useRef(false);
+  const lastServerSigRef = useRef("");
+  const sessionsFetchSeqRef = useRef(0);
+  const currentSetSeqRef = useRef(0);
+  const patchInFlightRef = useRef(0);
+
+  /** Pinta los mensajes del servidor si cambiaron (evita repintados inútiles). */
+  const applyServerMessages = useCallback((messages: ChatMessage[]) => {
+    const next = toItems(messages);
+    const sig = JSON.stringify(next);
+    if (sig === lastServerSigRef.current) return;
+    lastServerSigRef.current = sig;
+    // Los avisos de error de la UI no se persisten: mantenemos los visibles.
+    setItems((prev) => {
+      const errors = prev.filter((item) => item.kind === "error");
+      return errors.length ? [...next, ...errors] : next;
+    });
+  }, []);
 
   const refreshSessions = useCallback(async () => {
+    const seq = ++sessionsFetchSeqRef.current;
     const { sessions: list } = await api.sessions();
     setSessions(list);
+    const cur = currentIdRef.current;
+    // Solo limpiamos si el chat ya existía cuando arrancó esta petición: así una
+    // respuesta vieja de fondo no borra una sesión recién creada.
+    if (cur && seq > currentSetSeqRef.current && !list.some((s) => s.id === cur)) {
+      // La sesión se borró o perdimos acceso al proyecto: no dejar un chat huérfano.
+      currentIdRef.current = null;
+      lastServerSigRef.current = "";
+      setCurrent(null);
+      setItems([]);
+      setSharedRunning(false);
+    }
   }, []);
+
+  /** Relee la sesión abierta: mensajes nuevos de otro miembro y si hay un run activo. */
+  const refreshCurrentSession = useCallback(
+    async (id: string) => {
+      try {
+        const res = await api.getSession(id);
+        if (currentIdRef.current !== id || streamingRef.current) return;
+        applyServerMessages(res.messages);
+        setSharedRunning(Boolean(res.running));
+        // El modo plan/build es del chat compartido: si otro miembro lo cambia,
+        // lo reflejamos (salvo que tengamos un PATCH propio en vuelo).
+        if (patchInFlightRef.current === 0) {
+          setMode((prev) => (prev === res.session.mode ? prev : res.session.mode));
+        }
+        setCurrent((prev) => {
+          if (!prev || prev.id !== id) return prev;
+          return sameSession(prev, res.session) ? prev : res.session;
+        });
+      } catch {
+        // Sesión eliminada o sin acceso: el refresco de la lista lo resolverá.
+      }
+    },
+    [applyServerMessages],
+  );
 
   const refreshModels = useCallback(async () => {
     const [res, next] = await Promise.all([api.models(), api.info()]);
@@ -113,7 +169,7 @@ export default function App() {
   // La gestión de modelos (principal y ayudante) es de owner/admin del servidor.
   const canManageModels = anon || serverRole === "owner" || serverRole === "admin";
 
-  const loadProjects = useCallback(async () => {
+  const loadProjects = useCallback(async (silent = false) => {
     try {
       const { projects: list } = await api.projects();
       setProjects(list);
@@ -122,7 +178,7 @@ export default function App() {
         return list[0] ?? null;
       });
     } catch (err) {
-      setError((err as Error).message);
+      if (!silent) setError((err as Error).message);
     }
   }, []);
 
@@ -243,12 +299,68 @@ export default function App() {
     })();
   }, [project?.id]);
 
+  useEffect(() => {
+    currentIdRef.current = current?.id ?? null;
+  }, [current?.id]);
+
+  // Refresco de proyectos y sesiones: al añadir un miembro al proyecto o al
+  // crear un chat nuevo, el resto lo ve sin recargar la página.
+  useEffect(() => {
+    if (!active) return;
+    const tick = () => {
+      if (document.visibilityState === "hidden") return;
+      void refreshSessions().catch(() => undefined);
+      void loadProjects(true);
+    };
+    const timer = window.setInterval(tick, 5000);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") tick();
+    };
+    window.addEventListener("focus", tick);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", tick);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [active, refreshSessions, loadProjects]);
+
+  // Chat compartido en vivo: mientras no ejecutamos nosotros, releemos la
+  // sesión abierta para ver mensajes/ejecuciones de otros miembros.
+  useEffect(() => {
+    if (!active || !current?.id || !current.projectId || streaming) return;
+    const id = current.id;
+    const timer = window.setInterval(() => {
+      if (streamingRef.current || currentIdRef.current !== id) return;
+      void refreshCurrentSession(id);
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [active, current?.id, streaming, refreshCurrentSession]);
+
+  /** Un modelo personal del dueño puede no existir para otro miembro. */
+  const pickModelForSession = useCallback(
+    (sessionModel: string) => {
+      if (allModels.some((m) => m.ref === sessionModel)) return sessionModel;
+      if (model && allModels.some((m) => m.ref === model)) return model;
+      if (info?.defaultModel && allModels.some((m) => m.ref === info.defaultModel)) {
+        return info.defaultModel;
+      }
+      return allModels[0]?.ref ?? sessionModel;
+    },
+    [allModels, model, info?.defaultModel],
+  );
+
   const openSession = useCallback(async (id: string) => {
-    const { session, messages } = await api.getSession(id);
+    const { session, messages, running } = await api.getSession(id);
+    const initial = toItems(messages);
+    currentIdRef.current = session.id;
+    currentSetSeqRef.current = sessionsFetchSeqRef.current;
+    lastServerSigRef.current = JSON.stringify(initial);
     setCurrent(session);
     setMode(session.mode);
-    setModel(session.model);
-    setItems(toItems(messages));
+    setModel(pickModelForSession(session.model));
+    setItems(initial);
+    setSharedRunning(Boolean(running) && !streamingRef.current);
     setAttachments([]);
     if (session.projectId) {
       setProject((prev) =>
@@ -257,7 +369,7 @@ export default function App() {
           : (projects.find((p) => p.id === session.projectId) ?? prev),
       );
     }
-  }, [projects]);
+  }, [projects, pickModelForSession, applyServerMessages]);
 
   /** Crea la sesión actual si aún no existe (al enviar o al adjuntar). */
   const ensureSession = useCallback(async (): Promise<Session | null> => {
@@ -268,9 +380,13 @@ export default function App() {
         mode,
         project?.id,
       );
+      currentIdRef.current = res.session.id;
+      currentSetSeqRef.current = sessionsFetchSeqRef.current;
+      lastServerSigRef.current = "";
       setCurrent(res.session);
       setSessions((prev) => [res.session, ...prev]);
       setItems([]);
+      setSharedRunning(false);
       return res.session;
     } catch (err) {
       setError((err as Error).message);
@@ -284,9 +400,13 @@ export default function App() {
       mode,
       project?.id,
     );
+    currentIdRef.current = session.id;
+    currentSetSeqRef.current = sessionsFetchSeqRef.current;
+    lastServerSigRef.current = "";
     setSessions((prev) => [session, ...prev]);
     setCurrent(session);
     setItems([]);
+    setSharedRunning(false);
     setAttachments([]);
     setError(null);
   }, [model, mode, info, project?.id]);
@@ -294,7 +414,7 @@ export default function App() {
   const send = useCallback(async () => {
     const text = input.trim();
     const files = attachments;
-    if ((!text && !files.length) || streaming) return;
+    if ((!text && !files.length) || streaming || sharedRunning) return;
     setInput("");
     setError(null);
 
@@ -302,11 +422,13 @@ export default function App() {
     if (!session) return;
 
     setItems((prev) => [
-      ...prev,
+      ...prev.filter((item) => item.kind !== "error"),
       { kind: "user", text, ...(files.length ? { attachments: files } : {}) },
     ]);
     setAttachments([]);
+    streamingRef.current = true;
     setStreaming(true);
+    setSharedRunning(false);
 
     const onEvent = (event: AgentEvent) => {
       switch (event.type) {
@@ -363,7 +485,7 @@ export default function App() {
         session.id,
         {
           text,
-          model: session.model,
+          model: model || session.model,
           mode,
           ...(files.length
             ? { attachments: files.map((f) => ({ name: f.name, path: f.path })) }
@@ -374,12 +496,24 @@ export default function App() {
     } catch (err) {
       setError((err as Error).message);
     } finally {
+      streamingRef.current = false;
       setStreaming(false);
       setRunId(null);
       setApproval(null);
-      void refreshSessions();
+      void refreshSessions().catch(() => undefined);
+      void refreshCurrentSession(session.id);
     }
-  }, [input, attachments, streaming, ensureSession, mode, refreshSessions]);
+  }, [
+    input,
+    attachments,
+    streaming,
+    sharedRunning,
+    ensureSession,
+    mode,
+    model,
+    refreshSessions,
+    refreshCurrentSession,
+  ]);
 
   const attachFiles = async (list: FileList | null) => {
     if (!list?.length || uploading || streaming) return;
@@ -444,26 +578,46 @@ export default function App() {
 
   const changeMode = async (next: Mode) => {
     setMode(next);
-    if (current) {
+    if (!current) return;
+    patchInFlightRef.current++;
+    try {
       const { session } = await api.patchSession(current.id, { mode: next });
       setCurrent(session);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      patchInFlightRef.current--;
     }
   };
 
   const changeModel = async (ref: string) => {
     setModel(ref);
-    if (current) {
+    if (!current) return;
+    patchInFlightRef.current++;
+    try {
       const { session } = await api.patchSession(current.id, { model: ref });
       setCurrent(session);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      patchInFlightRef.current--;
     }
   };
 
   const deleteSession = async (id: string) => {
-    await api.deleteSession(id);
+    try {
+      await api.deleteSession(id);
+    } catch (err) {
+      setError((err as Error).message);
+      return;
+    }
     setSessions((prev) => prev.filter((s) => s.id !== id));
     if (current?.id === id) {
+      currentIdRef.current = null;
+      lastServerSigRef.current = "";
       setCurrent(null);
       setItems([]);
+      setSharedRunning(false);
       setAttachments([]);
     }
   };
@@ -694,10 +848,13 @@ export default function App() {
     setProjects([]);
     setProject(null);
     setMembers([]);
+    currentIdRef.current = null;
+    lastServerSigRef.current = "";
     setCurrent(null);
     setItems([]);
     setSessions([]);
     setAttachments([]);
+    setSharedRunning(false);
   };
 
   if (!auth) {
@@ -725,6 +882,7 @@ export default function App() {
       <Sidebar
         sessions={sessions}
         currentId={current?.id}
+        currentUserId={auth.user?.id ?? null}
         workspace={info?.workspace ?? ""}
         autoApprove={info?.autoApprove ?? false}
         canAdmin={canAdmin}
@@ -743,6 +901,14 @@ export default function App() {
             {current?.branch && (
               <span className="pill small" title={current.worktreePath ?? ""}>
                 {current.branch}
+              </span>
+            )}
+            {current?.projectId && (
+              <span
+                className="pill small"
+                title="Chat compartido con los miembros del proyecto"
+              >
+                compartido
               </span>
             )}
             {runtime?.state === "ready" && (
@@ -956,6 +1122,12 @@ export default function App() {
         )}
 
         <footer className="composer">
+          {sharedRunning && !streaming && (
+            <div className="muted small pad">
+              Hay una ejecución en curso en este chat compartido; espera a que termine
+              para enviar.
+            </div>
+          )}
           {attachments.length > 0 && (
             <div className="attach-list">
               {attachments.map((attachment) => (
@@ -1017,7 +1189,9 @@ export default function App() {
             ) : (
               <button
                 className="btn primary"
-                disabled={(!input.trim() && !attachments.length) || uploading}
+                disabled={
+                  (!input.trim() && !attachments.length) || uploading || sharedRunning
+                }
                 onClick={() => void send()}
               >
                 Enviar
@@ -1186,6 +1360,18 @@ export default function App() {
         onRefresh={refreshMyAI}
       />
     </div>
+  );
+}
+
+function sameSession(a: Session, b: Session): boolean {
+  return (
+    a.title === b.title &&
+    a.model === b.model &&
+    a.mode === b.mode &&
+    a.status === b.status &&
+    a.updated === b.updated &&
+    a.projectId === b.projectId &&
+    a.worktreePath === b.worktreePath
   );
 }
 

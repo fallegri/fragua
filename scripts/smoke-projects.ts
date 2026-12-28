@@ -90,11 +90,16 @@ async function invite(cookie: string, email: string) {
   return body.invite?.token ?? "";
 }
 
-async function chat(cookie: string, sessionId: string, text: string) {
+async function chat(
+  cookie: string,
+  sessionId: string,
+  text: string,
+  mode?: "plan" | "build",
+) {
   const res = await fetch(`${base}/api/sessions/${sessionId}/chat`, {
     method: "POST",
     headers: { "content-type": "application/json", cookie },
-    body: JSON.stringify({ text }),
+    body: JSON.stringify({ text, ...(mode ? { mode } : {}) }),
   });
   const body = await res.text();
   return { res, body };
@@ -322,18 +327,106 @@ try {
   const bobSeesAliceTask = await fetch(`${base}/api/sessions/${task.id}`, {
     headers: { cookie: bob.cookie },
   });
+  const bobSeesAliceTaskJson = await json(bobSeesAliceTask);
   check(
     "miembro puede leer la tarea del proyecto",
-    bobSeesAliceTask.status === 200,
+    bobSeesAliceTask.status === 200 &&
+      Array.isArray(bobSeesAliceTaskJson.messages) &&
+      typeof bobSeesAliceTaskJson.running === "boolean",
     String(bobSeesAliceTask.status),
   );
-  await bobSeesAliceTask.text();
 
-  const bobChatAliceTask = await chat(bob.cookie, task.id, "hola");
+  // --- Chat compartido del proyecto ---------------------------------------
+  const bobPatchTask = await fetch(`${base}/api/sessions/${task.id}`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json", cookie: bob.cookie },
+    body: JSON.stringify({ mode: "plan" }),
+  });
+  const bobPatchJson = await json(bobPatchTask);
   check(
-    "solo el dueño ejecuta chat en la tarea ajena (404)",
-    bobChatAliceTask.res.status === 404,
+    "miembro cambia el modo del chat compartido (planificación)",
+    bobPatchTask.status === 200 &&
+      (bobPatchJson.session as { mode?: string } | undefined)?.mode === "plan",
+    String(bobPatchTask.status),
+  );
+
+  const bobChatAliceTask = await chat(bob.cookie, task.id, "hola equipo");
+  check(
+    "miembro escribe en el chat compartido de la tarea del owner (200)",
+    bobChatAliceTask.res.status === 200,
     String(bobChatAliceTask.res.status),
+  );
+
+  const aliceTaskAfter = await fetch(`${base}/api/sessions/${task.id}`, {
+    headers: { cookie: alice.cookie },
+  });
+  const aliceTaskAfterJson = await json(aliceTaskAfter);
+  const sharedMessages = aliceTaskAfterJson.messages as {
+    role: string;
+    text?: string;
+  }[];
+  check(
+    "owner y miembro comparten el historial del chat",
+    aliceTaskAfter.status === 200 &&
+      sharedMessages.some((m) => m.role === "user" && m.text === "crea out.txt") &&
+      sharedMessages.some((m) => m.role === "user" && m.text === "hola equipo"),
+    JSON.stringify(sharedMessages.filter((m) => m.role === "user").map((m) => m.text)),
+  );
+
+  const bobTaskAfter = await fetch(`${base}/api/sessions/${task.id}`, {
+    headers: { cookie: bob.cookie },
+  });
+  const bobTaskAfterJson = await json(bobTaskAfter);
+  check(
+    "el miembro ve en la misma sesión los mensajes del owner",
+    bobTaskAfter.status === 200 &&
+      (bobTaskAfterJson.messages as { text?: string }[]).some(
+        (m) => m.text === "crea out.txt",
+      ),
+    String(bobTaskAfter.status),
+  );
+
+  const bobUpload = new FormData();
+  bobUpload.append(
+    "files",
+    new Blob(["nota compartida\n"], { type: "text/plain" }),
+    "nota.txt",
+  );
+  const bobUploadRes = await fetch(`${base}/api/sessions/${task.id}/attachments`, {
+    method: "POST",
+    headers: { cookie: bob.cookie },
+    body: bobUpload,
+  });
+  check(
+    "miembro adjunta archivos en el chat compartido",
+    bobUploadRes.status === 200,
+    String(bobUploadRes.status),
+  );
+  await bobUploadRes.text();
+
+  const bobDeleteAliceTask = await fetch(`${base}/api/sessions/${task.id}`, {
+    method: "DELETE",
+    headers: { cookie: bob.cookie },
+  });
+  check(
+    "miembro no borra la tarea del owner (404)",
+    bobDeleteAliceTask.status === 404,
+    String(bobDeleteAliceTask.status),
+  );
+  await bobDeleteAliceTask.text();
+
+  // Los chats personales sin proyecto siguen siendo privados.
+  const aliceSoloRes = await fetch(`${base}/api/sessions`, {
+    method: "POST",
+    headers: { "content-type": "application/json", cookie: alice.cookie },
+    body: JSON.stringify({ model: "mock/mock-1", mode: "plan", title: "Privada" }),
+  });
+  const aliceSolo = ((await json(aliceSoloRes)).session ?? {}) as { id?: string };
+  const bobChatSolo = await chat(bob.cookie, aliceSolo.id ?? "", "hola", "plan");
+  check(
+    "miembro del proyecto no entra en un chat privado ajeno (404)",
+    aliceSoloRes.status === 201 && bobChatSolo.res.status === 404,
+    `${aliceSoloRes.status}/${bobChatSolo.res.status}`,
   );
 
   const bobWsProject = await fetch(
@@ -387,6 +480,12 @@ try {
   });
   check("otro miembro no ve la tarea de Bob (404)", carolTask.status === 404, String(carolTask.status));
   await carolTask.text();
+  const carolChat = await chat(carol.cookie, task.id, "intrusa", "plan");
+  check(
+    "no miembro no escribe en el chat compartido (404)",
+    carolChat.res.status === 404,
+    String(carolChat.res.status),
+  );
   const carolWs = await fetch(
     `${base}/api/workspace?projectId=${encodeURIComponent(project.id)}`,
     { headers: { cookie: carol.cookie } },
@@ -408,15 +507,24 @@ try {
   check("owner sí ve el workspace global", ownerGlobalWs.status === 200, String(ownerGlobalWs.status));
   await ownerGlobalWs.text();
 
-  // Bob no está en sesiones de Alice del proyecto en su listado propio si no
-  // pertenecen a un proyecto suyo: al ser miembro, aparecen como tareas.
+  // El listado del miembro incluye tanto sus tareas como los chats
+  // compartidos creados por el owner en el proyecto.
   const bobSessions = (await (
     await fetch(`${base}/api/sessions`, { headers: { cookie: bob.cookie } })
   ).json()) as { sessions: Task[] };
   check(
-    "el listado incluye tareas de proyectos propios",
+    "el listado incluye tareas propias y chats compartidos del proyecto",
     bobSessions.sessions.some((s) => s.id === bobOwn.id) &&
       bobSessions.sessions.some((s) => s.id === task.id),
+  );
+  const bobProjectsRes = await fetch(`${base}/api/projects`, {
+    headers: { cookie: bob.cookie },
+  });
+  const bobProjects = (await json(bobProjectsRes)).projects as { id: string }[];
+  check(
+    "el miembro ve el proyecto en su listado",
+    bobProjectsRes.status === 200 && bobProjects.some((p) => p.id === project.id),
+    String(bobProjectsRes.status),
   );
 
   // --- Borrar tarea limpia worktree y rama --------------------------------

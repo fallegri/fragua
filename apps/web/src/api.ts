@@ -287,7 +287,9 @@ export const api = {
       body: JSON.stringify(sprintId ? { sprintId } : {}),
     }),
   getSession: (id: string) =>
-    json<{ session: Session; messages: ChatMessage[] }>(`/api/sessions/${id}`),
+    json<{ session: Session; messages: ChatMessage[]; running?: boolean }>(
+      `/api/sessions/${id}`,
+    ),
   patchSession: (id: string, patch: Partial<Pick<Session, "title" | "model" | "mode">>) =>
     json<{ session: Session }>(`/api/sessions/${id}`, {
       method: "PATCH",

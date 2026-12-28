@@ -3,6 +3,7 @@ import type { Session } from "../types.js";
 export function Sidebar({
   sessions,
   currentId,
+  currentUserId,
   workspace,
   autoApprove,
   canAdmin,
@@ -15,6 +16,7 @@ export function Sidebar({
 }: {
   sessions: Session[];
   currentId?: string;
+  currentUserId: string | null;
   workspace: string;
   autoApprove: boolean;
   canAdmin: boolean;
@@ -48,20 +50,26 @@ export function Sidebar({
           >
             <div className="session-main">
               <span className="session-title">{s.title}</span>
-              <span className="session-meta">
+              <span
+                className="session-meta"
+                title={s.projectId ? "Chat compartido del proyecto" : undefined}
+              >
                 {s.mode} · {s.model.split("/").pop()}
+                {s.projectId ? " · compartido" : ""}
               </span>
             </div>
-            <button
-              className="icon-btn"
-              title="Eliminar"
-              onClick={(e) => {
-                e.stopPropagation();
-                onDelete(s.id);
-              }}
-            >
-              ×
-            </button>
+            {(currentUserId ? s.ownerId === currentUserId : !s.ownerId) && (
+              <button
+                className="icon-btn"
+                title="Eliminar"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDelete(s.id);
+                }}
+              >
+                ×
+              </button>
+            )}
           </div>
         ))}
       </div>

@@ -5,6 +5,7 @@ export interface Session {
   title: string;
   model: string;
   mode: Mode;
+  ownerId?: string | null;
   projectId?: string | null;
   worktreePath?: string | null;
   branch?: string | null;

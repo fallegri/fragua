@@ -39,9 +39,16 @@ arrancar). No hace falta instalar nada en sus máquinas.
   todos (cookie `httpOnly` firmada con HMAC; el logout revoca el token).
 - Cada usuario crea **proyectos** e invita por email a otros usuarios ya
   registrados, con rol `owner` · `admin` · `member`.
-- **El historial es privado**: cada cuenta ve solo sus sesiones. Las
-  conversaciones que ya existían antes de crear la primera cuenta pasan al
-  owner (migración automática, sin pérdidas).
+- **Historial privado y chats compartidos**: tus sesiones sin proyecto son
+  privadas de tu cuenta. Los chats de un proyecto (tareas y planificación) se
+  **comparten entre sus miembros**: todos ven y escriben en la misma sesión,
+  ven los mensajes nuevos en unos segundos y comparten el modo Plan/Build.
+  Solo el dueño de una sesión puede borrarla. Las conversaciones que ya
+  existían antes de crear la primera cuenta pasan al owner (migración
+  automática, sin pérdidas).
+- **Miembros al día**: al añadirte a un proyecto, este y sus chats aparecen en
+  tu sesión en unos segundos sin recargar. Si un chat compartido tiene una
+  ejecución en curso, el compositor avisa y espera.
 - **Adjuntar archivos al chat**: botón 📎 en el compositor. Los archivos se
   guardan en `<workspace>/.fragua/uploads/<sesión>/` (máx. 20 MB y 5 por
   mensaje; el `.fragua/` está en `.gitignore`). El modelo recibe un extracto
@@ -227,6 +234,7 @@ npm run build:web    # UI estática; el server la sirve en :7317
 | F3.6 · Cargador dual + ayudante en RAM (`ask_helper`) | ✅ |
 | F3.7 · Actualización de llama.cpp al iniciar + buscador de GGUF | ✅ |
 | F3.8 · Progreso de actualización + dashboard + detener/parar servicio | ✅ |
+| F3.9 · Chat compartido por proyecto (miembros ven y escriben en la misma sesión) | ✅ |
 
 ## Notas
 
