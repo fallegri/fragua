@@ -1,4 +1,5 @@
 import { stat, rm, open } from "node:fs/promises";
+import { availableParallelism } from "node:os";
 import path from "node:path";
 import { CATALOG, resolveHfFile, resolveHfMmproj, slugify } from "./catalog.js";
 import {
@@ -8,13 +9,34 @@ import {
   sha256File,
 } from "./download.js";
 import { mmprojFile, modelFile, ModelStore } from "./store.js";
-import { LlamaSupervisor, probeToolCalling } from "./supervisor.js";
+import {
+  LlamaSupervisor,
+  probeToolCalling,
+  type SupervisorOptions,
+} from "./supervisor.js";
 import type { LocalModel, RuntimeStatus } from "./types.js";
 
 export type RuntimeEvent =
   | { type: "status"; status: RuntimeStatus }
   | { type: "model"; model: LocalModel }
-  | { type: "log"; line: string };
+  | { type: "log"; line: string }
+  | { type: "helper_status"; status: RuntimeStatus }
+  | { type: "helper_log"; line: string };
+
+export const DEFAULT_HELPER_CONTEXT = 4096;
+export const DEFAULT_HELPER_PORT = 8124;
+
+/** Hilos por defecto del ayudante: la mitad de los hilos lógicos, mínimo 1. */
+export function defaultHelperThreads(): number {
+  const logical = Math.max(1, availableParallelism());
+  return Math.max(1, Math.floor(logical / 2));
+}
+
+export interface HelperLoadOptions {
+  context?: number;
+  threads?: number;
+  port?: number;
+}
 
 export interface ManagerOptions {
   home: string;
@@ -22,15 +44,22 @@ export interface ManagerOptions {
   port?: number;
   ngl?: number;
   context?: number;
+  /** Defaults del ayudante en RAM; se pueden sobrescribir en cada carga. */
+  helper?: { port?: number; context?: number; threads?: number };
+  /** Para pruebas: construye el supervisor del ayudante con las opciones dadas. */
+  createHelperSupervisor?: (opts: SupervisorOptions) => LlamaSupervisor;
 }
 
 export class RuntimeManager {
   readonly store: ModelStore;
   readonly supervisor: LlamaSupervisor;
+  readonly helperSupervisor: LlamaSupervisor;
   private listeners = new Set<(event: RuntimeEvent) => void>();
   private downloading = new Map<string, AbortController>();
   /** Live progress (0..1) of the downloads currently running. */
   private progress = new Map<string, number>();
+  private helperBusy = false;
+  private helperCancelRequested = false;
 
   constructor(private readonly opts: ManagerOptions) {
     this.store = new ModelStore(opts.home);
@@ -42,6 +71,17 @@ export class RuntimeManager {
       context: opts.context,
       onLog: (line) => this.emit({ type: "log", line }),
     });
+    const helperOpts: SupervisorOptions = {
+      home: opts.home,
+      binaryPath: opts.binaryPath,
+      port: opts.helper?.port ?? DEFAULT_HELPER_PORT,
+      ngl: 0,
+      context: opts.helper?.context ?? DEFAULT_HELPER_CONTEXT,
+      onLog: (line) => this.emit({ type: "helper_log", line }),
+    };
+    this.helperSupervisor = opts.createHelperSupervisor
+      ? opts.createHelperSupervisor(helperOpts)
+      : new LlamaSupervisor(helperOpts);
   }
 
   on(listener: (event: RuntimeEvent) => void): () => void {
@@ -55,6 +95,10 @@ export class RuntimeManager {
 
   status(): RuntimeStatus {
     return this.supervisor.status;
+  }
+
+  helperStatus(): RuntimeStatus {
+    return this.helperSupervisor.status;
   }
 
   list(): LocalModel[] {
@@ -315,7 +359,92 @@ export class RuntimeManager {
     if (model && this.supervisor.status.modelId === id) {
       void this.supervisor.unload();
     }
+    if (model && this.helperSupervisor.status.modelId === id) {
+      void this.unloadHelper();
+    }
     this.store.remove(id);
+  }
+
+  /** Marca error del ayudante solo si no hay ningún proceso vivo del que depender. */
+  private helperValidationError(message: string): Error {
+    if (!this.helperSupervisor.running) {
+      this.helperSupervisor.status = {
+        state: "error",
+        error: message,
+        log: this.helperSupervisor.status.log,
+      };
+      this.emit({ type: "helper_status", status: this.helperSupervisor.status });
+    }
+    return new Error(message);
+  }
+
+  /**
+   * Carga el ayudante en RAM/CPU (`-ngl 0 --threads`, sin mmproj ni probe de
+   * tools). Una carga a la vez; pedir otra mientras tanto falla con un error
+   * claro y nunca pisa el modelo principal.
+   */
+  async loadHelper(id: string, options: HelperLoadOptions = {}): Promise<RuntimeStatus> {
+    const model = this.get(id);
+    if (!model) throw this.helperValidationError(`Modelo desconocido: ${id}`);
+    if (!model.downloaded) {
+      throw this.helperValidationError(`El modelo ${id} no está descargado`);
+    }
+    if (this.helperBusy) {
+      throw new Error("Ya hay una carga o descarga del ayudante en curso");
+    }
+    this.helperBusy = true;
+    this.helperCancelRequested = false;
+    try {
+      const status = await this.helperSupervisor.load(model, {
+        ngl: 0,
+        includeMmproj: false,
+        context: options.context || this.opts.helper?.context || DEFAULT_HELPER_CONTEXT,
+        threads: options.threads || this.opts.helper?.threads || defaultHelperThreads(),
+        port: options.port || this.opts.helper?.port || DEFAULT_HELPER_PORT,
+      });
+      if (this.helperCancelRequested) {
+        await this.helperSupervisor.unload();
+        this.helperSupervisor.status = {
+          state: "idle",
+          log: this.helperSupervisor.status.log,
+        };
+        this.emit({ type: "helper_status", status: this.helperSupervisor.status });
+        return this.helperSupervisor.status;
+      }
+      this.emit({ type: "helper_status", status });
+      return status;
+    } catch (err) {
+      if (this.helperCancelRequested) {
+        this.helperSupervisor.status = {
+          state: "idle",
+          log: this.helperSupervisor.status.log,
+        };
+        this.emit({ type: "helper_status", status: this.helperSupervisor.status });
+        return this.helperSupervisor.status;
+      }
+      const failure: RuntimeStatus = {
+        ...this.helperSupervisor.status,
+        state: "error",
+        error: (err as Error).message,
+      };
+      this.helperSupervisor.status = failure;
+      this.emit({ type: "helper_status", status: failure });
+      throw err;
+    } finally {
+      this.helperBusy = false;
+      this.helperCancelRequested = false;
+    }
+  }
+
+  async unloadHelper(): Promise<void> {
+    if (this.helperBusy) {
+      this.helperCancelRequested = true;
+      await this.helperSupervisor.unload();
+      this.emit({ type: "helper_status", status: this.helperSupervisor.status });
+      return;
+    }
+    await this.helperSupervisor.unload();
+    this.emit({ type: "helper_status", status: this.helperSupervisor.status });
   }
 
   async load(id: string): Promise<RuntimeStatus> {
@@ -342,9 +471,15 @@ export class RuntimeManager {
     this.emit({ type: "status", status: this.supervisor.status });
   }
 
+  /** Descarga principal y ayudante (apagado del servidor). */
+  async unloadAll(): Promise<void> {
+    await Promise.allSettled([this.unload(), this.unloadHelper()]);
+  }
+
   /** Wire a just-installed llama-server without a restart. */
   setBinaryPath(binaryPath: string | undefined): void {
     this.supervisor.setBinaryPath(binaryPath);
+    this.helperSupervisor.setBinaryPath(binaryPath);
     this.emit({ type: "status", status: this.supervisor.status });
   }
 }

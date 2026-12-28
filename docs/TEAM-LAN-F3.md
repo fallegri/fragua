@@ -116,6 +116,7 @@ de 8 KB. El texto completo queda en `.fragua/uploads/` para `read_file`.
 | **F3.3** | PDF: extracción de texto (`unpdf`) + render de páginas (`pdfjs-dist` + canvas), decisión por capacidad | ✅ |
 | **F3.4** | `mmproj` en el runtime del servidor: Qwen3-VL desde el catálogo, visión local y descarga conjunta modelo + proyector | ✅ |
 | **F3.5** | Companion WebSocket (F5): sin puertos abiertos, IPs dinámicas | ⏳ |
+| **F3.6** | Cargador dual: modelo principal en GPU + ayudante en RAM/CPU (`-ngl 0 --threads`), `helper/<id>` y tool `ask_helper` | ✅ |
 
 Orden recomendado: **F3.1 → F3.2 → F3.3 → F3.4**. Así el dev de frontend puede
 probar su Qwen3-VL en su PC en cuanto termine F3.2, F3.3 añade los PDFs
@@ -163,6 +164,40 @@ el `mmproj`, arranca `llama-server --model … --mmproj … --jinja` y publica e
 modelo como `local/qwen3-vl-4b-q4` con visión. Para un GGUF ya descargado, pega
 la ruta del modelo y del `mmproj` en «Usar un modelo ya descargado».
 
+### F3.6: cargador dual y ayudante en RAM
+
+El servidor puede mantener **dos** `llama-server` independientes:
+
+- **Principal (GPU)**: el flujo de siempre, `local/<id>`, con `-ngl 99` (o el
+  configurado), `--jinja` y `mmproj` si el modelo tiene visión.
+- **Ayudante (RAM/CPU)**: segundo supervisor con `-ngl 0 --threads <mitad de
+  lógicos>`, contexto 4096 por defecto, puerto libre desde 8124, sin `mmproj`
+  ni *probe* de tools. Solo se publica como `helper/<id>` («Ayudante (RAM)»,
+  sin visión) cuando está `ready`, y desaparece al descargarlo.
+
+Gestión (owner/admin del servidor; los miembros ven el panel en modo lectura y
+pueden **usar** los modelos ya cargados):
+
+- `PUT /api/models/helper/config`: `modelId`, `context` (512..131072),
+  `threads` (1..cores lógicos), `port` (1024..65535), `autostart` (por defecto
+  `false`). Persiste en `config.json` → `local.helper`.
+- `POST /api/models/helper/load` y `POST /api/models/helper/unload`.
+- `GET /api/info` y `GET /api/models` exponen `helper` y `helperConfig`.
+- SSE: `helper_status` y `helper_log` (sin romper `status`/`model`/`log`).
+- La carga y descarga de modelos (`/api/models/*`) está reservada a
+  owner/admin; `/api/config` sigue siendo solo del owner.
+
+La herramienta no mutante `ask_helper` solo se ofrece al modelo principal
+cuando el ayudante está `ready` y la sesión **no** usa `helper/...`. El modelo
+principal decide si la llama; no es un router oculto ni un fallback. La llamada
+va al endpoint del ayudante **sin tools, archivos ni visión** y devuelve solo
+texto. En tareas de proyecto, `defaultTaskScope()` incluye `ask_helper` como
+una tool más (sin `run_bash`).
+
+Defaults aprobados: cualquier GGUF instalado, contexto 4096, hilos = mitad de
+los lógicos, puerto libre desde 8124, sin `mmproj`, `autostart` desactivado.
+El apagado del servidor descarga ambos runtimes (`runtime.unloadAll()`).
+
 ### Tamaño según GPU del cliente
 
 | VRAM | Modelo recomendado | Contexto |
@@ -198,6 +233,12 @@ la ruta del modelo y del `mmproj` en «Usar un modelo ya descargado».
 - [x] El catálogo local descarga Qwen3-VL + `mmproj`, lo carga con `--mmproj` y
       lo expone como `local/qwen3-vl-4b-q4` con visión; si falta el proyector,
       el modelo no se marca como listo y la carga da un error claro.
+- [x] F3.6: dual loader con defaults del ayudante (4096, mitad de hilos, 8124,
+      sin `mmproj`, `autostart` off); `helper/<id>` sin visión solo en `ready`;
+      `ask_helper` visible solo con ayudante listo y oculto en sesiones
+      `helper/...`; permisos owner/admin y panel en modo lectura para miembros;
+      SSE `helper_status`/`helper_log`; apagado dual. Verificado con
+      `smoke:runtime` y `smoke:helper` (supervisor falso, sin binario real).
 
 ## 8b. Implementación (estado)
 
@@ -225,6 +266,29 @@ Archivos principales:
   falla con mensaje claro si falta.
 - `apps/server/src/state.ts`: el provider `local` se registra con `vision`
   cuando el runtime está listo.
+- F3.6:
+  - `packages/runtime/src/supervisor.ts`: `--threads`, `LlamaLoadOptions`
+    (`ngl`, `context`, `threads`, `includeMmproj`, `port`).
+  - `packages/runtime/src/manager.ts`: `helperSupervisor`, `helperStatus()`,
+    `loadHelper()`, `unloadHelper()`, `unloadAll()`, eventos
+    `helper_status`/`helper_log`.
+  - `packages/core/src/config.ts`: `HelperConfig`, `defaultHelperConfig()`,
+    `normalizeHelperConfig()` y merge de `local.helper`.
+  - `packages/core/src/tools/helper.ts`: tool `ask_helper` (no mutante,
+    timeout 120 s, solo texto, `max_tokens: 1024`).
+  - `packages/core/src/provider/index.ts`: `Registry.add()` acepta `label`.
+  - `apps/server/src/routes.ts`: endpoints helper, permisos owner/admin,
+    publicación `helper/<id>`, filtrado de `ask_helper` en chat y limpieza de
+    `local.helper.modelId` al borrar el modelo.
+  - `apps/server/src/state.ts` / `index.ts`: runtime dual, registro
+    `helper/<id>`, tools, config y apagado con `unloadAll()`.
+  - `apps/web/src/App.tsx`, `ModelsPanel.tsx`, `types.ts`, `api.ts`,
+    `styles.css`: dos tarjetas (Principal GPU / Ayudante RAM), formulario de
+    configuración, chips `GPU: …` / `RAM: …`, grupo «Ayudante (RAM)» y panel en
+    modo lectura para miembros.
+  - `scripts/smoke-runtime.ts`, `scripts/smoke-helper.ts`: argumentos, config
+    dual, supervisor falso, API, permisos, persistencia, SSE, registro
+    `helper/<id>` y tool `ask_helper`.
 
 Notas de comportamiento:
 

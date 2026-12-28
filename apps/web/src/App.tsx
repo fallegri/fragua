@@ -16,6 +16,8 @@ import type {
   ChatAttachment,
   ChatMessage,
   HardwareReport,
+  HelperConfig,
+  HelperConfigPatch,
   Info,
   Item,
   LocalModel,
@@ -39,7 +41,10 @@ export default function App() {
   const [allModels, setAllModels] = useState<ModelInfo[]>([]);
   const [localModels, setLocalModels] = useState<LocalModel[]>([]);
   const [runtime, setRuntime] = useState<RuntimeStatus | null>(null);
+  const [helper, setHelper] = useState<RuntimeStatus | null>(null);
+  const [helperConfig, setHelperConfig] = useState<HelperConfig | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
+  const [helperLogs, setHelperLogs] = useState<string[]>([]);
   const [streaming, setStreaming] = useState(false);
   const [runId, setRunId] = useState<string | null>(null);
   const [approval, setApproval] = useState<{
@@ -83,6 +88,8 @@ export default function App() {
     setAllModels(res.models);
     setLocalModels(res.local);
     setRuntime(res.runtime);
+    setHelper(res.helper);
+    setHelperConfig(res.helperConfig);
     setInfo(next);
   }, []);
 
@@ -95,6 +102,8 @@ export default function App() {
   const serverRole = auth?.user?.serverRole ?? null;
   // La configuración del servidor (workspace, autoApprove, modelos) es solo del owner.
   const canAdmin = anon || serverRole === "owner";
+  // La gestión de modelos (principal y ayudante) es de owner/admin del servidor.
+  const canManageModels = anon || serverRole === "owner" || serverRole === "admin";
 
   const loadProjects = useCallback(async () => {
     try {
@@ -131,9 +140,13 @@ export default function App() {
         ]);
         setInfo(i);
         setRuntime(i.runtime);
+        setHelper(i.helper);
+        setHelperConfig(i.helperConfig);
         setModel((prev) => prev || i.defaultModel);
         setAllModels(m.models);
         setLocalModels(m.local);
+        setHelper(m.helper ?? i.helper);
+        setHelperConfig(m.helperConfig ?? i.helperConfig);
         setSessions(s.sessions);
         setMyProviders(prov.providers);
         await loadProjects();
@@ -156,6 +169,9 @@ export default function App() {
       if (event.type === "status") {
         setRuntime(event.status);
         void refreshModels();
+      } else if (event.type === "helper_status") {
+        setHelper(event.status);
+        void refreshModels();
       } else if (event.type === "model") {
         setLocalModels((prev) => {
           const idx = prev.findIndex((m) => m.id === event.model.id);
@@ -166,6 +182,8 @@ export default function App() {
           next[idx] = event.model;
           return next;
         });
+      } else if (event.type === "helper_log") {
+        setHelperLogs((prev) => [...prev.slice(-199), event.line]);
       } else {
         setLogs((prev) => [...prev.slice(-199), event.line]);
       }
@@ -479,6 +497,56 @@ export default function App() {
     }
   };
 
+  const saveHelperConfig = async (patch: HelperConfigPatch) => {
+    setPanelError(null);
+    try {
+      const res = await api.setHelperConfig(patch);
+      setHelperConfig(res.helperConfig);
+      await refreshModels();
+    } catch (err) {
+      setPanelError((err as Error).message);
+    }
+  };
+
+  const loadHelperModel = async (patch?: HelperConfigPatch) => {
+    setPanelError(null);
+    setHelperLogs([]);
+    try {
+      if (patch) {
+        const saved = await api.setHelperConfig(patch);
+        setHelperConfig(saved.helperConfig);
+      }
+      await api.loadHelper();
+      const deadline = Date.now() + 90_000;
+      while (Date.now() < deadline) {
+        const res = await api.models();
+        setRuntime(res.runtime);
+        setLocalModels(res.local);
+        setAllModels(res.models);
+        setHelper(res.helper);
+        setHelperConfig(res.helperConfig);
+        if (res.helper.state === "error") {
+          if (res.helper.error) setPanelError(res.helper.error);
+          break;
+        }
+        if (res.helper.state === "ready") break;
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+    } catch (err) {
+      setPanelError((err as Error).message);
+    }
+  };
+
+  const unloadHelperModel = async () => {
+    setPanelError(null);
+    try {
+      await api.unloadHelper();
+      await refreshModels();
+    } catch (err) {
+      setPanelError((err as Error).message);
+    }
+  };
+
   const analyzeHardware = async () => {
     setAnalyzing(true);
     setPanelError(null);
@@ -606,7 +674,10 @@ export default function App() {
               </span>
             )}
             {runtime?.state === "ready" && (
-              <span className="pill ok small">local: {runtime.modelId}</span>
+              <span className="pill ok small">GPU: {runtime.modelId}</span>
+            )}
+            {helper?.state === "ready" && (
+              <span className="pill ok small">RAM: {helper.modelId}</span>
             )}
           </div>
 
@@ -871,12 +942,16 @@ export default function App() {
         onClose={() => setShowModels(false)}
         models={localModels}
         runtime={runtime}
+        helper={helper}
+        helperConfig={helperConfig}
+        helperLogs={helperLogs}
         binary={info?.binary ?? null}
         logs={logs}
         error={panelError}
         onDismissError={() => setPanelError(null)}
         hardware={hardware}
         analyzing={analyzing}
+        canManage={canManageModels}
         onAnalyze={() => void analyzeHardware()}
         onDownload={(id) => {
           setPanelError(null);
@@ -903,6 +978,9 @@ export default function App() {
         }}
         onLoad={(id) => void loadModel(id)}
         onUnload={() => void api.unloadModel()}
+        onSaveHelperConfig={(patch) => void saveHelperConfig(patch)}
+        onLoadHelper={(patch) => void loadHelperModel(patch)}
+        onUnloadHelper={() => void unloadHelperModel()}
         onDelete={(id) => {
           void api.deleteModel(id);
           void refreshModels();
@@ -1036,10 +1114,12 @@ function groupByProvider(models: ModelInfo[]): Record<string, ModelInfo[]> {
   const groups: Record<string, ModelInfo[]> = {};
   for (const model of models) {
     const key = model.local
-      ? "local"
+      ? "Local (GPU)"
       : model.scope === "mine"
         ? "Mi IA"
-        : model.provider;
+        : model.provider === "helper"
+          ? "Ayudante (RAM)"
+          : model.provider;
     (groups[key] ??= []).push(model);
   }
   return groups;

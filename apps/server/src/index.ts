@@ -50,7 +50,7 @@ function lanUrls(bindHost: string, port: number): string[] {
 
 async function shutdown(): Promise<void> {
   try {
-    await state.runtime.unload();
+    await state.runtime.unloadAll();
   } catch {
     // ignore
   }

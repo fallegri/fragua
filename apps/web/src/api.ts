@@ -7,6 +7,8 @@ import type {
   ChatMessage,
   FileClaim,
   HardwareReport,
+  HelperConfig,
+  HelperConfigPatch,
   Info,
   Invite,
   LocalModel,
@@ -168,9 +170,13 @@ export const api = {
       }),
     }),
   models: () =>
-    json<{ models: ModelInfo[]; local: LocalModel[]; runtime: RuntimeStatus }>(
-      "/api/models",
-    ),
+    json<{
+      models: ModelInfo[];
+      local: LocalModel[];
+      runtime: RuntimeStatus;
+      helper: RuntimeStatus;
+      helperConfig: HelperConfig;
+    }>("/api/models"),
   sessions: () => json<{ sessions: Session[] }>("/api/sessions"),
   createSession: (model: string, mode: Mode, projectId?: string | null) =>
     json<{ session: Session }>("/api/sessions", {
@@ -327,6 +333,15 @@ export const api = {
   loadModel: (id: string) =>
     json<{ started: boolean }>(`/api/models/${id}/load`, { method: "POST" }),
   unloadModel: () => json<{ ok: boolean }>("/api/models/unload", { method: "POST" }),
+  setHelperConfig: (patch: HelperConfigPatch) =>
+    json<{ helperConfig: HelperConfig }>("/api/models/helper/config", {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    }),
+  loadHelper: () =>
+    json<{ started: boolean }>("/api/models/helper/load", { method: "POST" }),
+  unloadHelper: () =>
+    json<{ ok: boolean }>("/api/models/helper/unload", { method: "POST" }),
   deleteModel: (id: string) =>
     json<{ ok: boolean }>(`/api/models/${id}`, { method: "DELETE" }),
   customModel: (repo: string, mmproj?: string) =>

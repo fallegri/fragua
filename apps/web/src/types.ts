@@ -97,10 +97,28 @@ export interface RuntimeStatus {
   log: string[];
 }
 
+export interface HelperConfig {
+  modelId?: string;
+  context: number;
+  threads: number;
+  port: number;
+  autostart: boolean;
+}
+
+export type HelperConfigPatch = Partial<{
+  modelId: string | null;
+  context: number;
+  threads: number;
+  port: number;
+  autostart: boolean;
+}>;
+
 export type RuntimeEvent =
   | { type: "status"; status: RuntimeStatus }
   | { type: "model"; model: LocalModel }
-  | { type: "log"; line: string };
+  | { type: "log"; line: string }
+  | { type: "helper_status"; status: RuntimeStatus }
+  | { type: "helper_log"; line: string };
 
 export interface Info {
   name: string;
@@ -109,6 +127,8 @@ export interface Info {
   defaultModel: string;
   autoApprove: boolean;
   runtime: RuntimeStatus;
+  helper: RuntimeStatus;
+  helperConfig: HelperConfig;
   binary: string | null;
 }
 

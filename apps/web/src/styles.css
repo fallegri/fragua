@@ -796,6 +796,46 @@ pre {
   border-color: #4b2529;
 }
 
+.runtime-card.helper-card {
+  border-color: #23384a;
+  background: #101923;
+}
+
+.runtime-card.helper-card.state-ready {
+  border-color: #1f4d33;
+}
+
+.helper-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 4px 0;
+}
+
+.helper-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.helper-form .input {
+  max-width: 110px;
+  padding: 5px 8px;
+}
+
+.helper-form .check-row {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+}
+
+.check-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+}
+
 .row {
   display: flex;
   align-items: center;

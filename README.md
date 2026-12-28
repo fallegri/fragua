@@ -88,7 +88,14 @@ primera vez.
   "local": {
     "llamaServerPath": "",
     "ngl": 99,
-    "context": 8192
+    "context": 8192,
+    "helper": {
+      "modelId": null,
+      "context": 4096,
+      "threads": 6,
+      "port": 8124,
+      "autostart": false
+    }
   }
 }
 ```
@@ -113,6 +120,20 @@ del modelo y la del `mmproj` en el mismo formulario. El panel avisa si falta el
 
 Flujo verificado con un GGUF real: descarga del motor (39 MB Vulkan),
 extracción, carga, chat y liberación de VRAM.
+
+### Ayudante en RAM (F3.6)
+
+En **Modelos locales** hay una segunda tarjeta, **Ayudante (RAM)**: carga otro
+GGUF en CPU (`-ngl 0 --threads`, sin `mmproj`, puerto libre desde 8124) sin
+quitar el modelo principal de la GPU. Por defecto contexto 4096, hilos = mitad
+de los lógicos y `autostart` desactivado; se configura en `local.helper`.
+
+Cuando está listo se publica como `helper/<id>` («Ayudante (RAM)», sin visión)
+y el modelo principal puede consultarlo con la tool `ask_helper` (solo texto,
+sin herramientas ni archivos). La tool se oculta si no hay ayudante o si la
+sesión usa `helper/...`. La gestión (configurar, cargar, descargar, descargar
+modelos, importar y borrar) es de **owner/admin** del servidor; los miembros
+ven el panel en modo lectura y pueden usar los modelos ya cargados.
 
 ## Mi IA: un modelo por usuario
 
@@ -156,7 +177,8 @@ scripts/           init-config, smokes
 npm run init         # crea %APPDATA%\fragua\config.json
 npm run typecheck    # TS en los 4 paquetes
 npm run smoke         # tools: read/write/edit/glob/grep/bash + path jail
-npm run smoke:runtime # catálogo, args de llama-server, mmproj y store
+npm run smoke:runtime # catálogo, args de llama-server, mmproj, store y runtime dual
+npm run smoke:helper  # ayudante en RAM: API, permisos, SSE, helper/<id> y ask_helper
 npm run smoke:agent   # loop del agente, plan/build y aprobaciones (LLM simulado)
 npm run smoke:api     # API + SSE + persistencia + Mi IA + PDF/visión de punta a punta
 npm run check        # todo lo anterior
@@ -178,6 +200,7 @@ npm run build:web    # UI estática; el server la sirve en :7317
 | F1b · sesiones por usuario + adjuntos en el chat | ✅ |
 | F3 · Mi IA por usuario + visión + PDFs | ✅ |
 | F3.4 · VL local (Qwen3-VL + `mmproj` en el runtime) | ✅ |
+| F3.6 · Cargador dual + ayudante en RAM (`ask_helper`) | ✅ |
 
 ## Notas
 

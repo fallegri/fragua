@@ -1,5 +1,11 @@
-import { useState } from "react";
-import type { HardwareReport, LocalModel, RuntimeStatus } from "../types.js";
+import { useEffect, useState } from "react";
+import type {
+  HardwareReport,
+  HelperConfig,
+  HelperConfigPatch,
+  LocalModel,
+  RuntimeStatus,
+} from "../types.js";
 
 type Backend = "auto" | "cuda" | "vulkan" | "cpu";
 type ProviderKind = "openai" | "anthropic" | "claude-mcp";
@@ -9,17 +15,24 @@ export function ModelsPanel({
   onClose,
   models,
   runtime,
+  helper,
+  helperConfig,
+  helperLogs,
   binary,
   logs,
   error,
   onDismissError,
   hardware,
   analyzing,
+  canManage,
   onAnalyze,
   onDownload,
   onCancel,
   onLoad,
   onUnload,
+  onSaveHelperConfig,
+  onLoadHelper,
+  onUnloadHelper,
   onDelete,
   onCustom,
   onImport,
@@ -29,17 +42,24 @@ export function ModelsPanel({
   onClose: () => void;
   models: LocalModel[];
   runtime: RuntimeStatus | null;
+  helper: RuntimeStatus | null;
+  helperConfig: HelperConfig | null;
+  helperLogs: string[];
   binary: string | null;
   logs: string[];
   error: string | null;
   onDismissError: () => void;
   hardware: HardwareReport | null;
   analyzing: boolean;
+  canManage: boolean;
   onAnalyze: () => void;
   onDownload: (id: string) => void;
   onCancel: (id: string) => void;
   onLoad: (id: string) => void;
   onUnload: () => void;
+  onSaveHelperConfig: (patch: HelperConfigPatch) => void;
+  onLoadHelper: (patch?: HelperConfigPatch) => void;
+  onUnloadHelper: () => void;
   onDelete: (id: string) => void;
   onCustom: (repo: string) => void;
   onImport: (path: string, mmprojPath?: string) => void;
@@ -50,13 +70,41 @@ export function ModelsPanel({
   const [mmprojPath, setMmprojPath] = useState("");
   const [backend, setBackend] = useState<Backend>("auto");
   const [showLogs, setShowLogs] = useState(false);
+  const [showHelperLogs, setShowHelperLogs] = useState(false);
   const [provider, setProvider] = useState<ProviderKind>("openai");
+  const [helperModelId, setHelperModelId] = useState("");
+  const [helperContext, setHelperContext] = useState("4096");
+  const [helperThreads, setHelperThreads] = useState("");
+  const [helperAutostart, setHelperAutostart] = useState(false);
+
+  useEffect(() => {
+    if (!helperConfig) return;
+    setHelperModelId(helperConfig.modelId ?? "");
+    setHelperContext(String(helperConfig.context));
+    setHelperThreads(String(helperConfig.threads));
+    setHelperAutostart(helperConfig.autostart);
+  }, [
+    helperConfig?.modelId,
+    helperConfig?.context,
+    helperConfig?.threads,
+    helperConfig?.autostart,
+  ]);
 
   if (!open) return null;
 
   const pathReady = ggufPath.trim().toLowerCase().endsWith(".gguf");
   const mmprojReady =
     !mmprojPath.trim() || mmprojPath.trim().toLowerCase().endsWith(".gguf");
+  const helperOptions = models.filter(
+    (m) => m.downloaded || (helperModelId !== "" && m.id === helperModelId),
+  );
+  const helperPatch = (): HelperConfigPatch => ({
+    modelId: helperModelId || null,
+    context: Number(helperContext),
+    threads: Number(helperThreads),
+    autostart: helperAutostart,
+  });
+  const helperLogLines = (helperLogs.length ? helperLogs : (helper?.log ?? [])).slice(-40);
 
   return (
     <div className="overlay" onClick={onClose}>
@@ -87,9 +135,16 @@ export function ModelsPanel({
           </div>
         )}
 
+        {!canManage && (
+          <div className="muted small">
+            Modo lectura: solo un owner/admin del servidor puede cargar, descargar o
+            modificar modelos. Los modelos ya cargados se pueden usar desde el selector.
+          </div>
+        )}
+
         <div className={`runtime-card state-${runtime?.state ?? "idle"}`}>
           <div className="row">
-            <strong>Runtime</strong>
+            <strong>Principal (GPU)</strong>
             <span className="pill">{runtime?.state ?? "idle"}</span>
           </div>
           {runtime?.modelId && <div className="muted small">modelo: {runtime.modelId}</div>}
@@ -100,24 +155,28 @@ export function ModelsPanel({
           </div>
 
           <div className="row gap wrap">
-            <select
-              className="select compact"
-              value={backend}
-              onChange={(e) => setBackend(e.target.value as Backend)}
-              title="Backend de GPU"
-            >
-              <option value="auto">auto</option>
-              <option value="vulkan">vulkan</option>
-              <option value="cuda">cuda</option>
-              <option value="cpu">cpu</option>
-            </select>
-            <button className="btn" onClick={() => onInstall(backend)}>
-              {binary ? "Reinstalar llama.cpp" : "Descargar llama.cpp"}
-            </button>
-            {runtime?.state === "ready" && (
-              <button className="btn danger" onClick={onUnload}>
-                Liberar VRAM
-              </button>
+            {canManage && (
+              <>
+                <select
+                  className="select compact"
+                  value={backend}
+                  onChange={(e) => setBackend(e.target.value as Backend)}
+                  title="Backend de GPU"
+                >
+                  <option value="auto">auto</option>
+                  <option value="vulkan">vulkan</option>
+                  <option value="cuda">cuda</option>
+                  <option value="cpu">cpu</option>
+                </select>
+                <button className="btn" onClick={() => onInstall(backend)}>
+                  {binary ? "Reinstalar llama.cpp" : "Descargar llama.cpp"}
+                </button>
+                {runtime?.state === "ready" && (
+                  <button className="btn danger" onClick={onUnload}>
+                    Liberar VRAM
+                  </button>
+                )}
+              </>
             )}
             <button className="btn ghost" onClick={() => setShowLogs((v) => !v)}>
               {showLogs ? "Ocultar log" : "Ver log"}
@@ -131,6 +190,108 @@ export function ModelsPanel({
           </p>
           {showLogs && (
             <pre className="log">{logs.slice(-40).join("\n") || "(sin logs)"}</pre>
+          )}
+        </div>
+
+        <div className={`runtime-card helper-card state-${helper?.state ?? "idle"}`}>
+          <div className="row">
+            <strong>Ayudante (RAM)</strong>
+            <span className="pill">{helper?.state ?? "idle"}</span>
+          </div>
+          {helper?.modelId && <div className="muted small">modelo: {helper.modelId}</div>}
+          {helper?.baseURL && <div className="muted small">endpoint: {helper.baseURL}</div>}
+          {helper?.error && <div className="error-text small">{helper.error}</div>}
+          <p className="muted small">
+            Corre en CPU con <code>-ngl 0 --threads</code>, sin visión ni herramientas.
+            Cuando está listo aparece como <code>helper/&lt;id&gt;</code> y el modelo
+            principal puede consultarlo con <code>ask_helper</code>.
+          </p>
+
+          <div className="helper-form">
+            <label className="muted small">
+              Modelo instalado
+              <select
+                className="select"
+                value={helperModelId}
+                disabled={!canManage}
+                onChange={(e) => setHelperModelId(e.target.value)}
+              >
+                <option value="">(sin modelo)</option>
+                {helperOptions.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label} · {m.id}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="row gap wrap">
+              <label className="muted small">
+                Contexto
+                <input
+                  className="input"
+                  type="number"
+                  min={512}
+                  max={131072}
+                  step={512}
+                  value={helperContext}
+                  disabled={!canManage}
+                  onChange={(e) => setHelperContext(e.target.value)}
+                />
+              </label>
+              <label className="muted small">
+                Hilos CPU
+                <input
+                  className="input"
+                  type="number"
+                  min={1}
+                  max={256}
+                  value={helperThreads}
+                  disabled={!canManage}
+                  onChange={(e) => setHelperThreads(e.target.value)}
+                />
+              </label>
+              <label className="muted small">
+                Puerto
+                <span className="mono"> {helperConfig?.port ?? 8124}</span>
+              </label>
+            </div>
+            <label className="check-row small">
+              <input
+                type="checkbox"
+                checked={helperAutostart}
+                disabled={!canManage}
+                onChange={(e) => setHelperAutostart(e.target.checked)}
+              />
+              <span>Cargar el ayudante al iniciar el servidor</span>
+            </label>
+          </div>
+
+          <div className="row gap wrap">
+            {canManage && (
+              <>
+                <button className="btn small" onClick={() => onSaveHelperConfig(helperPatch())}>
+                  Guardar
+                </button>
+                <button
+                  className="btn small primary"
+                  disabled={!helperModelId || helper?.state === "loading"}
+                  onClick={() => onLoadHelper(helperPatch())}
+                >
+                  Guardar y cargar en RAM
+                </button>
+                {(helper?.state === "ready" || helper?.state === "loading") && (
+                  <button className="btn small danger" onClick={onUnloadHelper}>
+                    Detener
+                  </button>
+                )}
+              </>
+            )}
+            <button className="btn small ghost" onClick={() => setShowHelperLogs((v) => !v)}>
+              {showHelperLogs ? "Ocultar log" : "Ver log"}
+            </button>
+          </div>
+          {showHelperLogs && (
+            <pre className="log">{helperLogLines.join("\n") || "(sin logs)"}</pre>
           )}
         </div>
 
@@ -170,7 +331,8 @@ export function ModelsPanel({
             <div className="muted small">Todavía no hay modelos importados.</div>
           )}
           {models.map((m) => {
-            const loaded = runtime?.state === "ready" && runtime.modelId === m.id;
+            const loadedGpu = runtime?.state === "ready" && runtime.modelId === m.id;
+            const loadedRam = helper?.state === "ready" && helper.modelId === m.id;
             const progress = m.progress ?? 0;
             const pct =
               progress > 0 && progress < 0.1
@@ -183,6 +345,8 @@ export function ModelsPanel({
                   <div className="model-name">
                     <span>{m.label}</span>
                     {m.vision && <span className="pill ok">visión</span>}
+                    {loadedGpu && <span className="pill ok">GPU</span>}
+                    {loadedRam && <span className="pill ok">RAM</span>}
                     {fit && (
                       <span
                         className={`pill ${
@@ -238,73 +402,87 @@ export function ModelsPanel({
                     </div>
                   )}
                 </div>
-                <div className="model-actions">
-                  {loaded ? (
-                    <span className="pill ok">cargado</span>
-                  ) : m.missing ? (
-                    <span className="pill">no encontrado</span>
-                  ) : m.downloading ? (
-                    <button className="btn small ghost" onClick={() => onCancel(m.id)}>
-                      Cancelar
-                    </button>
-                  ) : m.downloaded ? (
-                    <button className="btn small" onClick={() => onLoad(m.id)}>
-                      Cargar
-                    </button>
-                  ) : (
-                    <button className="btn small" onClick={() => onDownload(m.id)}>
-                      Descargar
-                    </button>
-                  )}
-                  {!m.downloading && (m.downloaded || m.missing || m.error) && (
-                    <button
-                      className="icon-btn"
-                      title={m.filePath ? "Quitar de la lista (no borra el archivo)" : "Eliminar"}
-                      onClick={() => onDelete(m.id)}
-                    >
-                      ×
-                    </button>
-                  )}
-                </div>
+                {canManage && (
+                  <div className="model-actions">
+                    {m.downloading ? (
+                      <button className="btn small ghost" onClick={() => onCancel(m.id)}>
+                        Cancelar
+                      </button>
+                    ) : m.missing ? (
+                      <span className="pill">no encontrado</span>
+                    ) : m.downloaded ? (
+                      <>
+                        {!loadedGpu && (
+                          <button className="btn small" onClick={() => onLoad(m.id)}>
+                            Cargar GPU
+                          </button>
+                        )}
+                        {!loadedRam && (
+                          <button
+                            className="btn small"
+                            onClick={() => onLoadHelper({ modelId: m.id })}
+                          >
+                            Cargar RAM
+                          </button>
+                        )}
+                      </>
+                    ) : (
+                      <button className="btn small" onClick={() => onDownload(m.id)}>
+                        Descargar
+                      </button>
+                    )}
+                    {!m.downloading && (m.downloaded || m.missing || m.error) && (
+                      <button
+                        className="icon-btn"
+                        title={m.filePath ? "Quitar de la lista (no borra el archivo)" : "Eliminar"}
+                        onClick={() => onDelete(m.id)}
+                      >
+                        ×
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             );
           })}
         </div>
 
-        <div className="custom">
-          <div className="section-label">Usar un modelo ya descargado</div>
-          <div className="row gap wrap">
-            <input
-              className="input"
-              placeholder="C:\ruta\al\modelo.gguf"
-              value={ggufPath}
-              onChange={(e) => setGgufPath(e.target.value)}
-            />
+        {canManage && (
+          <div className="custom">
+            <div className="section-label">Usar un modelo ya descargado</div>
+            <div className="row gap wrap">
+              <input
+                className="input"
+                placeholder="C:\ruta\al\modelo.gguf"
+                value={ggufPath}
+                onChange={(e) => setGgufPath(e.target.value)}
+              />
+            </div>
+            <div className="row gap wrap">
+              <input
+                className="input"
+                placeholder="C:\ruta\al\mmproj.gguf (opcional, para visión)"
+                value={mmprojPath}
+                onChange={(e) => setMmprojPath(e.target.value)}
+              />
+              <button
+                className="btn"
+                disabled={!pathReady || !mmprojReady}
+                onClick={() => {
+                  onImport(ggufPath.trim(), mmprojPath.trim() || undefined);
+                  setGgufPath("");
+                  setMmprojPath("");
+                }}
+              >
+                Añadir
+              </button>
+            </div>
+            <p className="muted small">
+              Los archivos se usan en su sitio: no se copian ni se mueven. Si añades el
+              <code> mmproj</code>, el modelo se marca como visión.
+            </p>
           </div>
-          <div className="row gap wrap">
-            <input
-              className="input"
-              placeholder="C:\ruta\al\mmproj.gguf (opcional, para visión)"
-              value={mmprojPath}
-              onChange={(e) => setMmprojPath(e.target.value)}
-            />
-            <button
-              className="btn"
-              disabled={!pathReady || !mmprojReady}
-              onClick={() => {
-                onImport(ggufPath.trim(), mmprojPath.trim() || undefined);
-                setGgufPath("");
-                setMmprojPath("");
-              }}
-            >
-              Añadir
-            </button>
-          </div>
-          <p className="muted small">
-            Los archivos se usan en su sitio: no se copian ni se mueven. Si añades el
-            <code> mmproj</code>, el modelo se marca como visión.
-          </p>
-        </div>
+        )}
 
         <div className="custom">
           <div className="section-label">¿No tienes modelo?</div>
@@ -335,32 +513,34 @@ export function ModelsPanel({
           </p>
         </div>
 
-        <div className="custom">
-          <div className="section-label">Añadir desde HuggingFace (lo descarga la app)</div>
-          <div className="row gap wrap">
-            <input
-              className="input"
-              placeholder="usuario/repo-GGUF"
-              value={repo}
-              onChange={(e) => setRepo(e.target.value)}
-            />
-            <button
-              className="btn"
-              disabled={!repo.includes("/")}
-              onClick={() => {
-                onCustom(repo.trim());
-                setRepo("");
-              }}
-            >
-              Añadir
-            </button>
+        {canManage && (
+          <div className="custom">
+            <div className="section-label">Añadir desde HuggingFace (lo descarga la app)</div>
+            <div className="row gap wrap">
+              <input
+                className="input"
+                placeholder="usuario/repo-GGUF"
+                value={repo}
+                onChange={(e) => setRepo(e.target.value)}
+              />
+              <button
+                className="btn"
+                disabled={!repo.includes("/")}
+                onClick={() => {
+                  onCustom(repo.trim());
+                  setRepo("");
+                }}
+              >
+                Añadir
+              </button>
+            </div>
+            <p className="muted small">
+              Se elige automáticamente la cuantización Q4_K_M. Si el repo incluye un
+              <code> mmproj-*.gguf</code> (modelos VL), también se descarga y se marca
+              como visión.
+            </p>
           </div>
-          <p className="muted small">
-            Se elige automáticamente la cuantización Q4_K_M. Si el repo incluye un
-            <code> mmproj-*.gguf</code> (modelos VL), también se descarga y se marca
-            como visión.
-          </p>
-        </div>
+        )}
       </div>
     </div>
   );

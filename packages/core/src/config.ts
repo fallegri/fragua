@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { join } from "node:path";
 
 export interface ProviderConfig {
@@ -10,11 +11,56 @@ export interface ProviderConfig {
   models: string[];
 }
 
+/** Configuración persistente del ayudante en RAM/CPU (`local.helper`). */
+export interface HelperConfig {
+  /** Id del GGUF instalado que se carga en RAM/CPU. */
+  modelId?: string;
+  /** Contexto del ayudante; por defecto 4096. */
+  context: number;
+  /** Hilos de CPU (`--threads`); por defecto la mitad de los lógicos. */
+  threads: number;
+  /** Puerto base; el supervisor busca uno libre desde aquí (8124). */
+  port: number;
+  /** Cargar el ayudante al iniciar el servidor (desactivado por defecto). */
+  autostart: boolean;
+}
+
 export interface LocalConfig {
   llamaServerPath?: string;
   port?: number;
   ngl?: number;
   context?: number;
+  helper?: HelperConfig;
+}
+
+export function defaultHelperConfig(): HelperConfig {
+  const logical = Math.max(1, availableParallelism());
+  return {
+    context: 4096,
+    threads: Math.max(1, Math.floor(logical / 2)),
+    port: 8124,
+    autostart: false,
+  };
+}
+
+/** Normaliza un `local.helper` persistido o recibido de la API. */
+export function normalizeHelperConfig(raw?: Partial<HelperConfig> | null): HelperConfig {
+  const defaults = defaultHelperConfig();
+  const modelId =
+    typeof raw?.modelId === "string" && raw.modelId.trim()
+      ? raw.modelId.trim()
+      : undefined;
+  const intIn = (value: unknown, min: number, max: number, fallback: number) =>
+    typeof value === "number" && Number.isInteger(value) && value >= min && value <= max
+      ? value
+      : fallback;
+  return {
+    ...(modelId ? { modelId } : {}),
+    context: intIn(raw?.context, 512, 131_072, defaults.context),
+    threads: intIn(raw?.threads, 1, 256, defaults.threads),
+    port: intIn(raw?.port, 1024, 65_535, defaults.port),
+    autostart: raw?.autostart === true,
+  };
 }
 
 export interface AppConfig {
@@ -96,7 +142,7 @@ export function defaultConfig(): AppConfig {
         models: ["qwen2.5-coder:7b"],
       },
     ],
-    local: { port: 8123, ngl: 99, context: 8192 },
+    local: { port: 8123, ngl: 99, context: 8192, helper: defaultHelperConfig() },
   };
 }
 
@@ -106,11 +152,16 @@ export function loadConfig(): AppConfig {
   if (!existsSync(file)) return base;
   try {
     const raw = JSON.parse(readFileSync(file, "utf8")) as Partial<AppConfig>;
+    const rawLocal = (raw.local ?? {}) as Partial<LocalConfig>;
     return {
       ...base,
       ...raw,
       providers: raw.providers?.length ? raw.providers : base.providers,
-      local: { ...base.local, ...(raw.local ?? {}) },
+      local: {
+        ...base.local,
+        ...rawLocal,
+        helper: normalizeHelperConfig(rawLocal.helper ?? base.local.helper),
+      },
       workspace: env("WORKSPACE") || raw.workspace || base.workspace,
       defaultModel: env("MODEL") || raw.defaultModel || base.defaultModel,
     };

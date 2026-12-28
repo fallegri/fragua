@@ -1,14 +1,20 @@
 import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import path from "node:path";
+import { defaultHelperConfig, normalizeHelperConfig } from "@fragua/core";
 import {
   CATALOG,
   ModelStore,
   RuntimeManager,
   buildLlamaArgs,
+  defaultHelperThreads,
   mmprojFile,
   modelsDir,
+  type LlamaSupervisor,
   type LocalModel,
+  type RuntimeEvent,
+  type RuntimeStatus,
+  type SupervisorOptions,
 } from "@fragua/runtime";
 
 const home = await mkdtemp(path.join(tmpdir(), "fragua-runtime-"));
@@ -47,6 +53,71 @@ try {
   check(
     "args: añade --mmproj con su ruta",
     mmAt >= 0 && mmArgs[mmAt + 1] === "C:\\models\\mmproj.gguf",
+  );
+  check("args: sin threads no añade --threads", !baseArgs.includes("--threads"));
+
+  const helperArgs = buildLlamaArgs({
+    model: "C:\\models\\qwen.gguf",
+    port: 8124,
+    context: 4096,
+    ngl: 0,
+    threads: 4,
+  });
+  const nglAt = helperArgs.indexOf("-ngl");
+  const threadsAt = helperArgs.indexOf("--threads");
+  check(
+    "args ayudante: -ngl 0",
+    nglAt >= 0 && helperArgs[nglAt + 1] === "0",
+    helperArgs.join(" "),
+  );
+  check(
+    "args ayudante: --threads 4",
+    threadsAt >= 0 && helperArgs[threadsAt + 1] === "4",
+  );
+  check("args ayudante: sin mmproj", !helperArgs.includes("--mmproj"));
+
+  // --- config del ayudante -------------------------------------------------
+  const helperDefaults = defaultHelperConfig();
+  const logical = Math.max(1, availableParallelism());
+  check("helper config: contexto 4096", helperDefaults.context === 4096);
+  check("helper config: puerto 8124", helperDefaults.port === 8124);
+  check("helper config: autostart desactivado", helperDefaults.autostart === false);
+  check(
+    "helper config: hilos = mitad de lógicos",
+    helperDefaults.threads === Math.max(1, Math.floor(logical / 2)) &&
+      defaultHelperThreads() === helperDefaults.threads,
+    `${helperDefaults.threads} de ${logical}`,
+  );
+  const normalized = normalizeHelperConfig({
+    modelId: "  ",
+    context: 1,
+    threads: 0,
+    port: 80,
+    autostart: true,
+  });
+  check(
+    "helper config: normaliza inválidos a defaults",
+    normalized.modelId === undefined &&
+      normalized.context === 4096 &&
+      normalized.threads === helperDefaults.threads &&
+      normalized.port === 8124 &&
+      normalized.autostart === true,
+    JSON.stringify(normalized),
+  );
+  const normalizedOk = normalizeHelperConfig({
+    modelId: " qwen ",
+    context: 2048,
+    threads: 2,
+    port: 8130,
+    autostart: false,
+  });
+  check(
+    "helper config: respeta valores válidos",
+    normalizedOk.modelId === "qwen" &&
+      normalizedOk.context === 2048 &&
+      normalizedOk.threads === 2 &&
+      normalizedOk.port === 8130 &&
+      normalizedOk.autostart === false,
   );
 
   // --- mmprojFile ---------------------------------------------------------
@@ -111,6 +182,91 @@ try {
     missingError = (err as Error).message;
   }
   check("import: error claro si falta el mmproj", /No existe el mmproj/.test(missingError), missingError);
+
+  // --- RuntimeManager dual con supervisor falso ----------------------------
+  let capturedHelperOpts: SupervisorOptions | undefined;
+  let capturedLoad = "";
+  const fakeHelper = {
+    status: { state: "idle", log: [] } as RuntimeStatus,
+    get running() {
+      return this.status.state === "ready" || this.status.state === "loading";
+    },
+    async load(model: LocalModel, loadOpts: {
+      ngl?: number;
+      context?: number;
+      threads?: number;
+      includeMmproj?: boolean;
+      port?: number;
+    } = {}) {
+      capturedLoad = JSON.stringify(loadOpts);
+      this.status = {
+        state: "ready",
+        modelId: model.id,
+        port: loadOpts.port,
+        baseURL: "http://127.0.0.1:1/v1",
+        log: ["fake listo"],
+      };
+      return this.status;
+    },
+    async unload() {
+      this.status = { state: "idle", log: this.status.log };
+    },
+    setBinaryPath() {},
+    resolveBinary: () => "fake-llama-server",
+  };
+  const dual = new RuntimeManager({
+    home,
+    createHelperSupervisor: (opts) => {
+      capturedHelperOpts = opts;
+      return fakeHelper as unknown as LlamaSupervisor;
+    },
+  });
+  check(
+    "dual: supervisor ayudante sin GPU y con log propio",
+    capturedHelperOpts?.ngl === 0 &&
+      capturedHelperOpts?.port === 8124 &&
+      capturedHelperOpts?.context === 4096,
+  );
+  const dualEvents: RuntimeEvent[] = [];
+  dual.on((event) => dualEvents.push(event));
+  await dual.loadHelper(model.id, { context: 2048, threads: 3, port: 8125 });
+  check(
+    "dual: loadHelper fuerza -ngl 0 y sin mmproj",
+    capturedLoad ===
+      JSON.stringify({
+        ngl: 0,
+        includeMmproj: false,
+        context: 2048,
+        threads: 3,
+        port: 8125,
+      }),
+    capturedLoad,
+  );
+  check("dual: estado del ayudante ready", dual.helperStatus().state === "ready");
+  check("dual: el principal sigue idle", dual.status().state === "idle");
+  check(
+    "dual: emite helper_status",
+    dualEvents.some(
+      (e) => e.type === "helper_status" && e.status.state === "ready",
+    ),
+  );
+  await dual.unloadAll();
+  check(
+    "dual: unloadAll descarga el ayudante",
+    dual.helperStatus().state === "idle" && fakeHelper.status.state === "idle",
+  );
+
+  let unknownHelperError = "";
+  try {
+    await dual.loadHelper("no-existe");
+  } catch (err) {
+    unknownHelperError = (err as Error).message;
+  }
+  check(
+    "dual: modelo desconocido deja error claro",
+    /Modelo desconocido/.test(unknownHelperError),
+    unknownHelperError,
+  );
 } finally {
   await rm(home, { recursive: true, force: true });
 }

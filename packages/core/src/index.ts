@@ -9,6 +9,7 @@ export * from "./tools/index.js";
 export * from "./tools/fs.js";
 export * from "./tools/search.js";
 export * from "./tools/shell.js";
+export * from "./tools/helper.js";
 export * from "./tools/util.js";
 export * from "./permissions.js";
 export * from "./auth.js";

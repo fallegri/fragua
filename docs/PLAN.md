@@ -86,8 +86,10 @@ GTX 1070 8 GB (Pascal, sin FlashAttention) + 32 GB RAM.
   GitHub (rama de sprint, `.github/CODEOWNERS`, merge a `main` con tag y backup
   bundle, push por etapas reanudable, panel Sprints) ✅. Plan en
   [TEAM-LAN-F2.md](./TEAM-LAN-F2.md).
-- **F3 ✅** «Mi IA» por usuario, visión y PDF. Ver
-  [TEAM-LAN-F3.md](./TEAM-LAN-F3.md).
+- **F3 ✅** «Mi IA» por usuario, visión y PDF; **F3.6 ✅** cargador dual
+  (principal GPU + ayudante RAM/CPU, `helper/<id>` y tool `ask_helper`). Ver
+  [TEAM-LAN-F3.md](./TEAM-LAN-F3.md) y
+  [CAMBIOS-AYUDANTE-RAM.md](./CAMBIOS-AYUDANTE-RAM.md).
 - **F4–F6 ⏳** catálogo de modelos, companion, fallback, presencia.
 
 ## Riesgos

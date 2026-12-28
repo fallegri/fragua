@@ -60,7 +60,7 @@ limpiarla, detén Fragua y elimina `local.helper` del `config.json`.
   ofrecida al modelo principal solo cuando el ayudante está listo; no es un
   router oculto ni un fallback automático.
 - **UI** (`apps/web`): dos tarjetas (GPU y RAM) en Modelos locales, acciones
-  «Cargar en GPU» / «Cargar en RAM», chips de estado y selector agrupado.
+  «Cargar GPU» / «Cargar RAM», chips de estado y selector agrupado.
 - **Pruebas y docs**: `smoke-runtime`, `smoke-helper` y documentación de fase.
 
 ## 3. Riesgos y mitigaciones
@@ -78,4 +78,19 @@ limpiarla, detén Fragua y elimina `local.helper` del `config.json`.
 | Fecha | Cambio | Verificación |
 |---|---|---|
 | 2026-12-26 | Punto de rollback `rollback-f3.6-ayudante-ram` y creación de este documento | Tag anotado sobre `19587f3`; `git show rollback-f3.6-ayudante-ram` |
-| 2026-12-26 | Implementación F3.6 (cargador dual, API, tool, UI y smokes) | `npm.cmd run check`, `npm.cmd run build:web`, smoke específico |
+| 2026-12-26 | Implementación F3.6 (cargador dual, API, tool, UI y smokes) | `npm.cmd run check` en verde (incluye `smoke:runtime` y `smoke:helper`), `npm.cmd run build:web` OK |
+
+### Verificación de cierre (F3.6)
+
+- `npm.cmd run typecheck`: 4 paquetes sin errores.
+- `npm.cmd run check`: todos los smokes en verde, incluidos
+  `smoke:runtime` (args `-ngl 0 --threads`, defaults/normalización de
+  `local.helper`, runtime dual con supervisor falso) y `smoke:helper`
+  (defaults, permisos owner/admin/member, validación y persistencia de config,
+  SSE `helper_status`/`helper_log`, publicación `helper/<id>`, tool
+  `ask_helper` y su ocultación, descarga y limpieza de `modelId` al borrar).
+- `npm.cmd run build:web`: build de la UI correcto.
+- El ayudante se prueba con un supervisor falso inyectado
+  (`AppState({ createHelperSupervisor })`), sin requerir `llama-server.exe` ni
+  GPU real; la integración real con llama.cpp comparte el camino ya verificado
+  del supervisor principal más `-ngl 0 --threads`.

@@ -23,6 +23,20 @@ export interface LlamaArgsOptions {
   port: number;
   context: number;
   ngl: number;
+  /** Hilos de CPU (`--threads`); si se omite, decide llama.cpp. */
+  threads?: number;
+}
+
+/** Opciones de carga de un supervisor (el principal y el ayudante las usan). */
+export interface LlamaLoadOptions {
+  /** Capas en GPU (`-ngl`); el ayudante usa 0. */
+  ngl?: number;
+  context?: number;
+  threads?: number;
+  /** `false` ignora el mmproj aunque el modelo lo tenga (ayudante sin visión). */
+  includeMmproj?: boolean;
+  /** Puerto base para buscar uno libre; por defecto el del supervisor. */
+  port?: number;
 }
 
 /** Args for llama-server; separated so they can be tested without a binary. */
@@ -40,6 +54,9 @@ export function buildLlamaArgs(opts: LlamaArgsOptions): string[] {
   ];
   if (opts.mmproj) args.push("--mmproj", opts.mmproj);
   args.push("-ngl", String(opts.ngl));
+  if (opts.threads !== undefined && Number.isFinite(opts.threads) && opts.threads > 0) {
+    args.push("--threads", String(opts.threads));
+  }
   return args;
 }
 
@@ -72,7 +89,7 @@ export class LlamaSupervisor {
     return findFile(path.join(this.opts.home, "bin"), name);
   }
 
-  async load(model: LocalModel): Promise<RuntimeStatus> {
+  async load(model: LocalModel, loadOpts: LlamaLoadOptions = {}): Promise<RuntimeStatus> {
     await this.unload();
 
     const binary = this.resolveBinary();
@@ -85,21 +102,23 @@ export class LlamaSupervisor {
     const file = modelFile(this.opts.home, model);
     if (!existsSync(file)) throw new Error(`El modelo ${model.id} no está descargado`);
 
-    const mmproj = mmprojFile(this.opts.home, model);
-    if (mmproj && !existsSync(mmproj)) {
+    const includeMmproj = loadOpts.includeMmproj !== false;
+    const mmproj = includeMmproj ? mmprojFile(this.opts.home, model) : undefined;
+    if (includeMmproj && mmproj && !existsSync(mmproj)) {
       throw new Error(
         `Falta el mmproj de ${model.id} (es un modelo con visión): ` +
           "vuelve a descargar el modelo o importa el mmproj junto al GGUF.",
       );
     }
 
-    const port = await findFreePort(this.opts.port ?? 8123);
+    const port = await findFreePort(loadOpts.port ?? this.opts.port ?? 8123);
     const args = buildLlamaArgs({
       model: file,
       mmproj,
       port,
-      context: model.context || this.opts.context || 8192,
-      ngl: this.opts.ngl ?? 99,
+      context: loadOpts.context || model.context || this.opts.context || 8192,
+      ngl: loadOpts.ngl ?? this.opts.ngl ?? 99,
+      threads: loadOpts.threads,
     });
 
     this.status = { state: "loading", modelId: model.id, port, log: [] };

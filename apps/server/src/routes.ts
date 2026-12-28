@@ -1,5 +1,6 @@
 import { promises as fsp } from "node:fs";
 import type { Dirent } from "node:fs";
+import { availableParallelism } from "node:os";
 import path from "node:path";
 import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
@@ -52,6 +53,7 @@ import {
   type TeamUser,
   type ToolCall,
   type ChatAttachment,
+  type HelperConfig,
   type ModelInfo,
   type UserProviderModel,
 } from "@fragua/core";
@@ -1792,6 +1794,8 @@ export function createApp(state: AppState) {
       defaultModel: state.config.defaultModel,
       autoApprove: state.config.autoApprove,
       runtime: state.runtime.status(),
+      helper: state.runtime.helperStatus(),
+      helperConfig: state.helperConfig(),
       binary: state.runtime.supervisor.resolveBinary() ?? null,
     }),
   );
@@ -1817,6 +1821,8 @@ export function createApp(state: AppState) {
       models: [...global, ...mine],
       local: state.runtime.list(),
       runtime: state.runtime.status(),
+      helper: state.runtime.helperStatus(),
+      helperConfig: state.helperConfig(),
     });
   });
 
@@ -1852,8 +1858,115 @@ export function createApp(state: AppState) {
     }),
   );
 
+  // --- Ayudante en RAM (F3.6): config y ciclo de vida (owner/admin) ---------
+
+  app.put("/api/models/helper/config", async (c) => {
+    const denied = requireServer(c, "owner", "admin");
+    if (denied) return denied;
+    const body = (await c.req.json().catch(() => null)) as unknown;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return c.json({ error: "cuerpo inválido" }, 400);
+    }
+    const raw = body as Record<string, unknown>;
+    const allowed = new Set(["modelId", "context", "threads", "port", "autostart"]);
+    for (const key of Object.keys(raw)) {
+      if (!allowed.has(key)) {
+        return c.json({ error: `campo no permitido en helper: ${key}` }, 400);
+      }
+    }
+    const next: HelperConfig = { ...state.helperConfig() };
+    if ("modelId" in raw) {
+      if (raw.modelId === null || raw.modelId === "") {
+        delete next.modelId;
+      } else if (typeof raw.modelId === "string") {
+        const id = raw.modelId.trim();
+        if (!id) {
+          delete next.modelId;
+        } else {
+          const model = state.runtime.get(id);
+          if (!model) return c.json({ error: `Modelo desconocido: ${id}` }, 404);
+          if (!model.downloaded) {
+            return c.json({ error: `El modelo ${id} no está descargado` }, 400);
+          }
+          next.modelId = id;
+        }
+      } else {
+        return c.json({ error: "modelId debe ser texto o null" }, 400);
+      }
+    }
+    if ("context" in raw) {
+      const n = raw.context;
+      if (typeof n !== "number" || !Number.isInteger(n) || n < 512 || n > 131_072) {
+        return c.json({ error: "context debe ser un entero entre 512 y 131072" }, 400);
+      }
+      next.context = n;
+    }
+    if ("threads" in raw) {
+      const n = raw.threads;
+      const maxThreads = Math.max(1, availableParallelism());
+      if (
+        typeof n !== "number" ||
+        !Number.isInteger(n) ||
+        n < 1 ||
+        n > maxThreads
+      ) {
+        return c.json(
+          { error: `threads debe ser un entero entre 1 y ${maxThreads}` },
+          400,
+        );
+      }
+      next.threads = n;
+    }
+    if ("port" in raw) {
+      const n = raw.port;
+      if (typeof n !== "number" || !Number.isInteger(n) || n < 1024 || n > 65_535) {
+        return c.json({ error: "port debe ser un entero entre 1024 y 65535" }, 400);
+      }
+      next.port = n;
+    }
+    if ("autostart" in raw) {
+      if (typeof raw.autostart !== "boolean") {
+        return c.json({ error: "autostart debe ser booleano" }, 400);
+      }
+      next.autostart = raw.autostart;
+    }
+    state.updateConfig({ local: { helper: next } });
+    return c.json({ helperConfig: state.helperConfig() });
+  });
+
+  app.post("/api/models/helper/load", (c) => {
+    const denied = requireServer(c, "owner", "admin");
+    if (denied) return denied;
+    const cfg = state.helperConfig();
+    if (!cfg.modelId) {
+      return c.json({ error: "Elige un modelo para el ayudante en RAM" }, 400);
+    }
+    const model = state.runtime.get(cfg.modelId);
+    if (!model) return c.json({ error: `Modelo desconocido: ${cfg.modelId}` }, 404);
+    if (!model.downloaded) {
+      return c.json({ error: `El modelo ${cfg.modelId} no está descargado` }, 400);
+    }
+    void state.runtime
+      .loadHelper(cfg.modelId, {
+        context: cfg.context,
+        threads: cfg.threads,
+        port: cfg.port,
+      })
+      .catch((err) => state.logHelper(`ayudante: ${(err as Error).message}`));
+    return c.json({ started: true }, 202);
+  });
+
+  app.post("/api/models/helper/unload", (c) => {
+    const denied = requireServer(c, "owner", "admin");
+    if (denied) return denied;
+    void state.runtime
+      .unloadHelper()
+      .catch((err) => state.logHelper(`ayudante: ${(err as Error).message}`));
+    return c.json({ ok: true });
+  });
+
   app.post("/api/models/:id/download", (c) => {
-    const denied = requireServer(c, "owner");
+    const denied = requireServer(c, "owner", "admin");
     if (denied) return denied;
     const id = c.req.param("id");
     if (!state.runtime.get(id)) return c.json({ error: `Modelo desconocido: ${id}` }, 404);
@@ -1865,14 +1978,14 @@ export function createApp(state: AppState) {
   });
 
   app.post("/api/models/:id/cancel", (c) => {
-    const denied = requireServer(c, "owner");
+    const denied = requireServer(c, "owner", "admin");
     if (denied) return denied;
     state.runtime.cancelDownload(c.req.param("id"));
     return c.json({ ok: true });
   });
 
   app.post("/api/models/:id/load", (c) => {
-    const denied = requireServer(c, "owner");
+    const denied = requireServer(c, "owner", "admin");
     if (denied) return denied;
     const id = c.req.param("id");
     void state.runtime.load(id).catch((err) => state.log(`carga: ${err.message}`));
@@ -1880,14 +1993,14 @@ export function createApp(state: AppState) {
   });
 
   app.post("/api/models/unload", (c) => {
-    const denied = requireServer(c, "owner");
+    const denied = requireServer(c, "owner", "admin");
     if (denied) return denied;
     void state.runtime.unload();
     return c.json({ ok: true });
   });
 
   app.post("/api/models/custom", async (c) => {
-    const denied = requireServer(c, "owner");
+    const denied = requireServer(c, "owner", "admin");
     if (denied) return denied;
     const body = (await c.req.json().catch(() => ({}))) as {
       repo?: string;
@@ -1910,14 +2023,20 @@ export function createApp(state: AppState) {
   });
 
   app.delete("/api/models/:id", (c) => {
-    const denied = requireServer(c, "owner");
+    const denied = requireServer(c, "owner", "admin");
     if (denied) return denied;
-    state.runtime.remove(c.req.param("id"));
+    const id = c.req.param("id");
+    const helper = state.helperConfig();
+    if (helper.modelId === id) {
+      delete helper.modelId;
+      state.updateConfig({ local: { helper } });
+    }
+    state.runtime.remove(id);
     return c.json({ ok: true });
   });
 
   app.post("/api/models/import", async (c) => {
-    const denied = requireServer(c, "owner");
+    const denied = requireServer(c, "owner", "admin");
     if (denied) return denied;
     const body = (await c.req.json().catch(() => ({}))) as {
       path?: string;
@@ -1940,7 +2059,7 @@ export function createApp(state: AppState) {
   });
 
   app.post("/api/models/binary/install", async (c) => {
-    const denied = requireServer(c, "owner");
+    const denied = requireServer(c, "owner", "admin");
     if (denied) return denied;
     const body = (await c.req.json().catch(() => ({}))) as {
       backend?: "auto" | "cuda" | "vulkan" | "cpu";
@@ -2355,6 +2474,17 @@ export function createApp(state: AppState) {
           }
         : undefined;
 
+    const helperAvailable =
+      state.runtime.helperStatus().state === "ready" &&
+      resolved.info.provider !== "helper";
+    const tools = helperAvailable
+      ? state.tools
+      : state.tools.filter((t) => t.name !== "ask_helper");
+    const helperNote = helperAvailable
+      ? "Hay un ayudante cargado en RAM/CPU. Puedes consultarlo con ask_helper cuando lo consideres útil; " +
+        "es solo texto, sin archivos, herramientas ni visión, y la decisión de llamarlo es tuya."
+      : undefined;
+
     void (async () => {
       const heartbeat = session.projectId
         ? setInterval(() => {
@@ -2368,10 +2498,10 @@ export function createApp(state: AppState) {
           system: buildSystemPrompt({
             workspace,
             mode,
-            extra: state.config.systemExtra,
+            extra: [state.config.systemExtra, helperNote].filter(Boolean).join("\n\n") || undefined,
           }),
           messages,
-          tools: state.tools,
+          tools,
           vision,
           ctx: {
             workspace,

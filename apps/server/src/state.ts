@@ -6,20 +6,34 @@ import {
   SprintService,
   homeDir,
   loadConfig,
+  normalizeHelperConfig,
   saveConfig,
   loadOrCreateSecret,
   SessionStore,
   TeamStore,
   UserProviderStore,
   buildRegistry,
+  createAskHelperTool,
   createTools,
   OpenAIProvider,
   type AppConfig,
+  type HelperConfig,
+  type LocalConfig,
   type Registry,
   type ToolDef,
 } from "@fragua/core";
-import { RuntimeManager, type RuntimeEvent } from "@fragua/runtime";
+import {
+  RuntimeManager,
+  type LlamaSupervisor,
+  type RuntimeEvent,
+  type SupervisorOptions,
+} from "@fragua/runtime";
 import type { Run } from "./runs.js";
+
+export interface AppStateOptions {
+  /** Para pruebas: construye el supervisor del ayudante con las opciones dadas. */
+  createHelperSupervisor?: (opts: SupervisorOptions) => LlamaSupervisor;
+}
 
 export class AppState {
   config: AppConfig;
@@ -37,7 +51,7 @@ export class AppState {
 
   private modelListeners = new Set<(event: RuntimeEvent) => void>();
 
-  constructor() {
+  constructor(opts: AppStateOptions = {}) {
     this.config = loadConfig();
 
     // Running the server from apps/server should not jail the agent there.
@@ -103,20 +117,40 @@ export class AppState {
     const oldest = this.team.listUsers()[0];
     if (oldest) this.sessions.adoptOrphans(oldest.id);
 
-    this.tools = createTools();
     this.runtime = new RuntimeManager({
       home: homeDir(),
       binaryPath: this.config.local.llamaServerPath,
       port: this.config.local.port,
       ngl: this.config.local.ngl,
       context: this.config.local.context,
+      helper: this.helperConfig(),
+      ...(opts.createHelperSupervisor
+        ? { createHelperSupervisor: opts.createHelperSupervisor }
+        : {}),
     });
+    this.tools = [
+      ...createTools(),
+      createAskHelperTool(() => this.runtime.helperStatus()),
+    ];
 
     this.runtime.on((event) => {
       if (event.type === "status") this.registerLocal(event.status);
+      if (event.type === "helper_status") this.registerHelper(event.status);
       for (const listener of this.modelListeners) listener(event);
     });
     this.registerLocal(this.runtime.status());
+    this.registerHelper(this.runtime.helperStatus());
+
+    const helper = this.helperConfig();
+    if (helper.autostart && helper.modelId) {
+      void this.runtime
+        .loadHelper(helper.modelId, {
+          context: helper.context,
+          threads: helper.threads,
+          port: helper.port,
+        })
+        .catch((err) => this.logHelper(`ayudante: ${(err as Error).message}`));
+    }
 
     if (!path.isAbsolute(this.config.workspace)) {
       this.config.workspace = path.resolve(this.config.workspace);
@@ -139,6 +173,26 @@ export class AppState {
     }
   }
 
+  private registerHelper(status: {
+    state: string;
+    baseURL?: string;
+    modelId?: string;
+  }): void {
+    this.registry.removeProvider("helper");
+    if (status.state === "ready" && status.baseURL && status.modelId) {
+      this.registry.add(
+        new OpenAIProvider("helper", status.baseURL, "helper"),
+        [status.modelId],
+        { vision: false, label: `${status.modelId} (RAM)` },
+      );
+    }
+  }
+
+  /** Configuración normalizada del ayudante (defaults incluidos). */
+  helperConfig(): HelperConfig {
+    return normalizeHelperConfig(this.config.local.helper);
+  }
+
   onModels(listener: (event: RuntimeEvent) => void): () => void {
     this.modelListeners.add(listener);
     return () => this.modelListeners.delete(listener);
@@ -148,11 +202,26 @@ export class AppState {
     for (const listener of this.modelListeners) listener({ type: "log", line });
   }
 
-  updateConfig(patch: Partial<AppConfig>): AppConfig {
-    this.config = { ...this.config, ...patch };
-    if (patch.local) this.config.local = { ...this.config.local, ...patch.local };
-    if (patch.local?.llamaServerPath !== undefined) {
-      this.runtime.setBinaryPath(patch.local.llamaServerPath || undefined);
+  logHelper(line: string): void {
+    for (const listener of this.modelListeners) listener({ type: "helper_log", line });
+  }
+
+  updateConfig(
+    patch: Partial<Omit<AppConfig, "local">> & { local?: Partial<LocalConfig> },
+  ): AppConfig {
+    const { local, ...rest } = patch;
+    this.config = { ...this.config, ...rest };
+    if (local) {
+      const mergedLocal: LocalConfig = { ...this.config.local, ...local };
+      // `helper` se guarda completo (no parcial): así borrar `modelId` al
+      // eliminar el modelo no resucita el valor anterior al fusionar.
+      if (local.helper) {
+        mergedLocal.helper = normalizeHelperConfig(local.helper);
+      }
+      this.config.local = mergedLocal;
+    }
+    if (local?.llamaServerPath !== undefined) {
+      this.runtime.setBinaryPath(local.llamaServerPath || undefined);
     }
     saveConfig(this.config);
     return this.config;
