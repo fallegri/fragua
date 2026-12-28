@@ -17,6 +17,46 @@ interface Release {
   assets: ReleaseAsset[];
 }
 
+export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+/** Estado de la comprobación de actualización de llama.cpp. */
+export type LlamaUpdateStatus =
+  | "idle"
+  | "checking"
+  | "up-to-date"
+  | "available"
+  | "not-installed"
+  | "unknown"
+  | "offline"
+  | "error";
+
+export interface LlamaUpdateInfo {
+  status: LlamaUpdateStatus;
+  /** Build instalado detectado en la ruta (p. ej. `b13586`). */
+  installed: string | null;
+  /** Último release compatible con este SO/arquitectura. */
+  latest: string | null;
+  updateAvailable: boolean;
+  checkedAt: string | null;
+  error?: string;
+}
+
+export interface CheckLlamaUpdateOptions {
+  binaryPath?: string | null;
+  fetcher?: FetchLike;
+  timeoutMs?: number;
+}
+
+class ReleaseHttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "ReleaseHttpError";
+  }
+}
+
 const ARCHIVE = /\.(zip|tar\.gz)$/i;
 
 export function hasNvidia(): boolean {
@@ -45,18 +85,24 @@ function archTokens(): string[] {
  * binaries are published as `bNNNNN` releases. Scan recent releases and pick the
  * newest one that ships a build for this platform.
  */
-async function findRelease(): Promise<{ release: Release; plat: string }> {
+async function findRelease(
+  fetcher: FetchLike = fetch,
+  timeoutMs = 10_000,
+): Promise<{ release: Release; plat: string }> {
   const plat = platformToken();
-  const res = await fetch(
+  const res = await fetcher(
     "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=30",
     {
       headers: {
         accept: "application/vnd.github+json",
         "user-agent": "fragua",
       },
+      signal: AbortSignal.timeout(timeoutMs),
     },
   );
-  if (!res.ok) throw new Error(`GitHub HTTP ${res.status} al buscar releases`);
+  if (!res.ok) {
+    throw new ReleaseHttpError(res.status, `GitHub HTTP ${res.status} al buscar releases`);
+  }
   const releases = (await res.json()) as Release[];
 
   const release = releases.find((r) =>
@@ -77,6 +123,83 @@ async function findRelease(): Promise<{ release: Release; plat: string }> {
 }
 
 /**
+ * Extrae el build instalado de una ruta creada por Fragua:
+ * `<home>/bin/<tag>-<backend>/...` (o un zip oficial `llama-<tag>-...`).
+ */
+export function buildFromBinaryPath(binaryPath?: string | null): string | null {
+  if (!binaryPath) return null;
+  const parts = binaryPath.replace(/\\/g, "/").split("/").filter(Boolean);
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (parts[i]!.toLowerCase() !== "bin") continue;
+    const match = /^(b\d+)(?:[-_].*)?$/i.exec(parts[i + 1]!);
+    if (match) return match[1]!.toLowerCase();
+  }
+  for (const part of parts) {
+    const match = /^llama-(b\d+)(?:[-_].*)?$/i.exec(part);
+    if (match) return match[1]!.toLowerCase();
+  }
+  return null;
+}
+
+function buildNumber(tag: string): number | null {
+  const match = /^b?(\d+)$/i.exec(tag.trim());
+  return match ? Number(match[1]) : null;
+}
+
+/** `true` si `latest` es más nuevo que `installed` (o distinto si no son numéricos). */
+export function isNewerLlamaBuild(latest: string, installed: string): boolean {
+  const a = buildNumber(latest);
+  const b = buildNumber(installed);
+  if (a !== null && b !== null) return a > b;
+  return latest.trim().toLowerCase() !== installed.trim().toLowerCase();
+}
+
+/**
+ * Comprueba si hay un release de llama.cpp más nuevo que el build instalado.
+ * Nunca lanza: sin red devuelve `offline` y un fallo de GitHub `error`.
+ */
+export async function checkLlamaUpdate(
+  opts: CheckLlamaUpdateOptions = {},
+): Promise<LlamaUpdateInfo> {
+  const binaryPath = opts.binaryPath ?? null;
+  const installed = buildFromBinaryPath(binaryPath);
+  const checkedAt = new Date().toISOString();
+  const base: LlamaUpdateInfo = {
+    status: "idle",
+    installed,
+    latest: null,
+    updateAvailable: false,
+    checkedAt,
+  };
+  if (!binaryPath) {
+    return { ...base, status: "not-installed" };
+  }
+  try {
+    const { release } = await findRelease(opts.fetcher ?? fetch, opts.timeoutMs ?? 10_000);
+    const latest = release.tag_name.trim() || null;
+    if (!installed) {
+      return { ...base, status: "unknown", latest };
+    }
+    if (!latest) {
+      return { ...base, status: "unknown" };
+    }
+    const updateAvailable = isNewerLlamaBuild(latest, installed);
+    return {
+      ...base,
+      status: updateAvailable ? "available" : "up-to-date",
+      latest,
+      updateAvailable,
+    };
+  } catch (err) {
+    const message = (err as Error)?.message || String(err);
+    if (err instanceof ReleaseHttpError) {
+      return { ...base, status: "error", error: message };
+    }
+    return { ...base, status: "offline", error: message };
+  }
+}
+
+/**
  * Downloads a llama.cpp release build and extracts it under `<home>/bin/<tag>`.
  * Returns the absolute path to `llama-server`.
  */
@@ -84,8 +207,9 @@ export async function installLlamaServer(
   home: string,
   backend: Backend = "auto",
   onLog: (line: string) => void = () => {},
+  fetcher: FetchLike = fetch,
 ): Promise<string> {
-  const { release, plat } = await findRelease();
+  const { release, plat } = await findRelease(fetcher);
 
   const assets = release.assets.filter(
     (a) =>

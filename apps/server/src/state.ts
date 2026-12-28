@@ -24,7 +24,10 @@ import {
 } from "@fragua/core";
 import {
   RuntimeManager,
+  buildFromBinaryPath,
+  checkLlamaUpdate,
   type LlamaSupervisor,
+  type LlamaUpdateInfo,
   type RuntimeEvent,
   type SupervisorOptions,
 } from "@fragua/runtime";
@@ -33,6 +36,8 @@ import type { Run } from "./runs.js";
 export interface AppStateOptions {
   /** Para pruebas: construye el supervisor del ayudante con las opciones dadas. */
   createHelperSupervisor?: (opts: SupervisorOptions) => LlamaSupervisor;
+  /** Para pruebas: inyecta el chequeo de actualizaciones de llama.cpp. */
+  checkLlamaUpdate?: (binaryPath: string | null) => Promise<LlamaUpdateInfo>;
 }
 
 export class AppState {
@@ -48,8 +53,11 @@ export class AppState {
   runtime: RuntimeManager;
   tools: ToolDef[];
   runs = new Map<string, Run>();
+  llamaUpdate: LlamaUpdateInfo;
 
   private modelListeners = new Set<(event: RuntimeEvent) => void>();
+  private updateChecker: (binaryPath: string | null) => Promise<LlamaUpdateInfo>;
+  private updateInFlight: Promise<LlamaUpdateInfo> | null = null;
 
   constructor(opts: AppStateOptions = {}) {
     this.config = loadConfig();
@@ -132,11 +140,20 @@ export class AppState {
       ...createTools(),
       createAskHelperTool(() => this.runtime.helperStatus()),
     ];
+    this.updateChecker =
+      opts.checkLlamaUpdate ?? ((binaryPath) => checkLlamaUpdate({ binaryPath }));
+    this.llamaUpdate = {
+      status: "idle",
+      installed: buildFromBinaryPath(this.runtime.resolveBinary()),
+      latest: null,
+      updateAvailable: false,
+      checkedAt: null,
+    };
 
     this.runtime.on((event) => {
       if (event.type === "status") this.registerLocal(event.status);
       if (event.type === "helper_status") this.registerHelper(event.status);
-      for (const listener of this.modelListeners) listener(event);
+      this.emitModel(event);
     });
     this.registerLocal(this.runtime.status());
     this.registerHelper(this.runtime.helperStatus());
@@ -198,8 +215,56 @@ export class AppState {
     return () => this.modelListeners.delete(listener);
   }
 
+  private emitModel(event: RuntimeEvent): void {
+    for (const listener of this.modelListeners) listener(event);
+  }
+
+  /**
+   * Comprueba si hay un release más nuevo de llama.cpp. Deduplica llamadas
+   * simultáneas y nunca lanza: los fallos quedan en `llamaUpdate`.
+   */
+  async checkLlamaUpdate(): Promise<LlamaUpdateInfo> {
+    if (this.updateInFlight) return this.updateInFlight;
+    const binary = this.runtime.resolveBinary() ?? null;
+    const installed = buildFromBinaryPath(binary);
+    this.llamaUpdate = {
+      status: "checking",
+      installed,
+      latest: this.llamaUpdate.latest,
+      updateAvailable: false,
+      checkedAt: this.llamaUpdate.checkedAt,
+    };
+    this.emitModel({ type: "llama_update", update: this.llamaUpdate });
+
+    const run = (async (): Promise<LlamaUpdateInfo> => {
+      let next: LlamaUpdateInfo;
+      try {
+        next = await this.updateChecker(binary);
+      } catch (err) {
+        next = {
+          status: "error",
+          installed,
+          latest: null,
+          updateAvailable: false,
+          checkedAt: new Date().toISOString(),
+          error: (err as Error).message,
+        };
+      }
+      this.llamaUpdate = next;
+      this.emitModel({ type: "llama_update", update: next });
+      this.log(describeLlamaUpdate(next));
+      return next;
+    })();
+    this.updateInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.updateInFlight === run) this.updateInFlight = null;
+    }
+  }
+
   log(line: string): void {
-    for (const listener of this.modelListeners) listener({ type: "log", line });
+    this.emitModel({ type: "log", line });
   }
 
   logHelper(line: string): void {
@@ -222,6 +287,11 @@ export class AppState {
     }
     if (local?.llamaServerPath !== undefined) {
       this.runtime.setBinaryPath(local.llamaServerPath || undefined);
+      this.llamaUpdate = {
+        ...this.llamaUpdate,
+        installed: buildFromBinaryPath(this.runtime.resolveBinary()),
+      };
+      this.emitModel({ type: "llama_update", update: this.llamaUpdate });
     }
     saveConfig(this.config);
     return this.config;
@@ -243,5 +313,24 @@ export class AppState {
     } catch {
       // ignore
     }
+  }
+}
+
+function describeLlamaUpdate(info: LlamaUpdateInfo): string {
+  switch (info.status) {
+    case "available":
+      return `llama.cpp: actualización disponible ${info.installed ?? "?"} → ${info.latest ?? "?"}`;
+    case "up-to-date":
+      return `llama.cpp al día (${info.installed ?? "?"})`;
+    case "not-installed":
+      return "llama.cpp: no instalado; no se comprobó actualización";
+    case "unknown":
+      return `llama.cpp: build instalado desconocido; última versión ${info.latest ?? "?"}`;
+    case "offline":
+      return "llama.cpp: sin conexión; no se pudo comprobar la actualización";
+    case "error":
+      return `llama.cpp: error al comprobar la actualización: ${info.error ?? "desconocido"}`;
+    default:
+      return "llama.cpp: comprobando actualización";
   }
 }

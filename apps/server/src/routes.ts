@@ -61,6 +61,7 @@ import { installLlamaServer, buildReport, detectHardware } from "@fragua/runtime
 import { Run } from "./runs.js";
 import { extractPdfText, renderPdfPages } from "./pdf.js";
 import { FailureLimiter } from "./rate-limit.js";
+import { browseModels } from "./model-browser.js";
 import type { AppState } from "./state.js";
 
 type Env = { Variables: { user?: TeamUser } };
@@ -1796,6 +1797,7 @@ export function createApp(state: AppState) {
       runtime: state.runtime.status(),
       helper: state.runtime.helperStatus(),
       helperConfig: state.helperConfig(),
+      llamaUpdate: state.llamaUpdate,
       binary: state.runtime.supervisor.resolveBinary() ?? null,
     }),
   );
@@ -1823,7 +1825,20 @@ export function createApp(state: AppState) {
       runtime: state.runtime.status(),
       helper: state.runtime.helperStatus(),
       helperConfig: state.helperConfig(),
+      llamaUpdate: state.llamaUpdate,
     });
+  });
+
+  // Navegador de GGUF en el equipo servidor para «Usar un modelo ya descargado».
+  app.get("/api/models/browse", async (c) => {
+    const denied = requireServer(c, "owner", "admin");
+    if (denied) return denied;
+    try {
+      const result = await browseModels(c.req.query("path"), state.config.workspace);
+      return c.json(result);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
   });
 
   app.get("/api/hardware", async (c) => {
@@ -2058,6 +2073,13 @@ export function createApp(state: AppState) {
     }
   });
 
+  app.post("/api/models/binary/check-update", async (c) => {
+    const denied = requireServer(c, "owner", "admin");
+    if (denied) return denied;
+    const llamaUpdate = await state.checkLlamaUpdate();
+    return c.json({ llamaUpdate });
+  });
+
   app.post("/api/models/binary/install", async (c) => {
     const denied = requireServer(c, "owner", "admin");
     if (denied) return denied;
@@ -2069,8 +2091,10 @@ export function createApp(state: AppState) {
     )
       .then((binary) => {
         state.runtime.setBinaryPath(binary);
-        state.updateConfig({ local: { ...state.config.local, llamaServerPath: binary } });
+        state.updateConfig({ local: { llamaServerPath: binary } });
         state.log(`llama-server instalado en ${binary}`);
+        // El build cambió: volver a comprobar si hay otro release más nuevo.
+        void state.checkLlamaUpdate();
       })
       .catch((err) => state.log(`instalación fallida: ${err.message}`));
     return c.json({ started: true }, 202);

@@ -3,6 +3,7 @@ import type {
   AuditEntry,
   AuthState,
   AgentProfile,
+  BrowseResult,
   ChatAttachment,
   ChatMessage,
   FileClaim,
@@ -11,6 +12,7 @@ import type {
   HelperConfigPatch,
   Info,
   Invite,
+  LlamaUpdateInfo,
   LocalModel,
   Mode,
   ModelInfo,
@@ -176,7 +178,16 @@ export const api = {
       runtime: RuntimeStatus;
       helper: RuntimeStatus;
       helperConfig: HelperConfig;
+      llamaUpdate: LlamaUpdateInfo;
     }>("/api/models"),
+  browseModels: (path?: string) =>
+    json<BrowseResult>(
+      `/api/models/browse${path ? `?path=${encodeURIComponent(path)}` : ""}`,
+    ),
+  checkLlamaUpdate: () =>
+    json<{ llamaUpdate: LlamaUpdateInfo }>("/api/models/binary/check-update", {
+      method: "POST",
+    }),
   sessions: () => json<{ sessions: Session[] }>("/api/sessions"),
   createSession: (model: string, mode: Mode, projectId?: string | null) =>
     json<{ session: Session }>("/api/sessions", {

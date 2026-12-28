@@ -9,6 +9,7 @@ import {
   sha256File,
 } from "./download.js";
 import { mmprojFile, modelFile, ModelStore } from "./store.js";
+import type { LlamaUpdateInfo } from "./binary.js";
 import {
   LlamaSupervisor,
   probeToolCalling,
@@ -21,7 +22,8 @@ export type RuntimeEvent =
   | { type: "model"; model: LocalModel }
   | { type: "log"; line: string }
   | { type: "helper_status"; status: RuntimeStatus }
-  | { type: "helper_log"; line: string };
+  | { type: "helper_log"; line: string }
+  | { type: "llama_update"; update: LlamaUpdateInfo };
 
 export const DEFAULT_HELPER_CONTEXT = 4096;
 export const DEFAULT_HELPER_PORT = 8124;
@@ -95,6 +97,11 @@ export class RuntimeManager {
 
   status(): RuntimeStatus {
     return this.supervisor.status;
+  }
+
+  /** Ruta absoluta del `llama-server` en uso, si existe. */
+  resolveBinary(): string | undefined {
+    return this.supervisor.resolveBinary();
   }
 
   helperStatus(): RuntimeStatus {

@@ -113,12 +113,53 @@ export type HelperConfigPatch = Partial<{
   autostart: boolean;
 }>;
 
+export type LlamaUpdateStatus =
+  | "idle"
+  | "checking"
+  | "up-to-date"
+  | "available"
+  | "not-installed"
+  | "unknown"
+  | "offline"
+  | "error";
+
+export interface LlamaUpdateInfo {
+  status: LlamaUpdateStatus;
+  installed: string | null;
+  latest: string | null;
+  updateAvailable: boolean;
+  checkedAt: string | null;
+  error?: string;
+}
+
+export interface BrowseEntry {
+  name: string;
+  path: string;
+  type: "dir" | "file";
+  sizeBytes?: number;
+}
+
+export interface BrowseShortcut {
+  label: string;
+  path: string;
+}
+
+export interface BrowseResult {
+  path: string;
+  parent: string | null;
+  roots: BrowseShortcut[];
+  quick: BrowseShortcut[];
+  entries: BrowseEntry[];
+  truncated: boolean;
+}
+
 export type RuntimeEvent =
   | { type: "status"; status: RuntimeStatus }
   | { type: "model"; model: LocalModel }
   | { type: "log"; line: string }
   | { type: "helper_status"; status: RuntimeStatus }
-  | { type: "helper_log"; line: string };
+  | { type: "helper_log"; line: string }
+  | { type: "llama_update"; update: LlamaUpdateInfo };
 
 export interface Info {
   name: string;
@@ -129,6 +170,7 @@ export interface Info {
   runtime: RuntimeStatus;
   helper: RuntimeStatus;
   helperConfig: HelperConfig;
+  llamaUpdate: LlamaUpdateInfo;
   binary: string | null;
 }
 

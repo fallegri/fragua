@@ -67,6 +67,7 @@ primera vez.
 | `FRAGUA_WORKSPACE` | workspace del agente | `CODEAI_WORKSPACE` |
 | `FRAGUA_MODEL` | modelo por defecto | `CODEAI_MODEL` |
 | `FRAGUA_LLAMA_SERVER` | ruta a `llama-server` | `CODEAI_LLAMA_SERVER` |
+| `FRAGUA_UPDATE_CHECK` | `off` desactiva la búsqueda de actualización de llama.cpp al iniciar | `CODEAI_UPDATE_CHECK` |
 
 ## Configuración
 
@@ -104,12 +105,19 @@ primera vez.
 
 1. En la UI, abre **⚙ Modelos locales** y pulsa **Descargar llama.cpp**
    (elige `vulkan` si tienes una GTX 10xx; `auto` también elige Vulkan).
-2. Descarga un GGUF del catálogo, o pega la ruta de uno que ya tengas
-   (se usa en su sitio, no se copia). Enlaces a Hugging Face dentro del panel.
-   La tarjeta muestra el porcentaje en vivo y permite **Cancelar**; al
-   reanudar continúa desde el byte donde se quedó.
+2. Descarga un GGUF del catálogo, o usa **Buscar…** en «Usar un modelo ya
+   descargado» para elegir un `.gguf` (y su `mmproj` opcional) del equipo
+   servidor, o pega la ruta a mano. Se usa en su sitio, no se copia. Enlaces a
+   Hugging Face dentro del panel. La tarjeta muestra el porcentaje en vivo y
+   permite **Cancelar**; al reanudar continúa desde el byte donde se quedó.
 3. Pulsa **Cargar**. El modelo aparece como `local/<id>` y el agente lo usa
    como cualquier otro.
+
+Al iniciar el servidor se comprueba en segundo plano (si hay internet) si
+existe una versión más nueva de `llama.cpp`; el estado queda en la tarjeta
+**Principal (GPU)** con los botones **Buscar actualización** y **Actualizar a …**
+(solo owner/admin). Sin conexión queda «sin conexión» sin afectar al arranque.
+Para desactivarlo: `FRAGUA_UPDATE_CHECK=off`.
 
 El catálogo incluye **Qwen3-VL 4B** (`Qwen/Qwen3-VL-4B-Instruct-GGUF`). Al
 añadirlo descarga también su `mmproj`, arranca `llama-server --mmproj` y lo
@@ -179,6 +187,7 @@ npm run typecheck    # TS en los 4 paquetes
 npm run smoke         # tools: read/write/edit/glob/grep/bash + path jail
 npm run smoke:runtime # catálogo, args de llama-server, mmproj, store y runtime dual
 npm run smoke:helper  # ayudante en RAM: API, permisos, SSE, helper/<id> y ask_helper
+npm run smoke:models  # actualización de llama.cpp (offline/online simulado) y buscador de GGUF
 npm run smoke:agent   # loop del agente, plan/build y aprobaciones (LLM simulado)
 npm run smoke:api     # API + SSE + persistencia + Mi IA + PDF/visión de punta a punta
 npm run check        # todo lo anterior
@@ -201,6 +210,7 @@ npm run build:web    # UI estática; el server la sirve en :7317
 | F3 · Mi IA por usuario + visión + PDFs | ✅ |
 | F3.4 · VL local (Qwen3-VL + `mmproj` en el runtime) | ✅ |
 | F3.6 · Cargador dual + ayudante en RAM (`ask_helper`) | ✅ |
+| F3.7 · Actualización de llama.cpp al iniciar + buscador de GGUF | ✅ |
 
 ## Notas
 

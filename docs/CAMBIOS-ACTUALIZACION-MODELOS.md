@@ -91,8 +91,14 @@ estructura en esta fase: no hay claves nuevas obligatorias.
 | Fecha | Cambio | Verificación |
 |---|---|---|
 | 2026-12-27 | Punto de rollback `rollback-f3.7-actualizacion-modelos` y creación de este documento | Tag anotado sobre `421aa23`; `git show rollback-f3.7-actualizacion-modelos` |
-| 2026-12-27 | Implementación F3.7 en curso | Pendiente de cierre |
+| 2026-12-27 | Implementación F3.7: runtime (`checkLlamaUpdate`, `buildFromBinaryPath`), estado/SSE y arranque, endpoints `check-update` y `browse`, UI de aviso y modal de búsqueda, `smoke:models` y docs | `npm.cmd run check` y `npm.cmd run build:web` en verde |
 
 ### Verificación de cierre (F3.7)
 
-- Pendiente de ejecutar `npm.cmd run check` y `npm.cmd run build:web`.
+- `npm.cmd run check`: typecheck + `smoke`, `smoke:runtime`, `smoke:helper`,
+  `smoke:models` (nuevo), `smoke:agent`, `smoke:security` (ampliado),
+  `smoke:projects`, `smoke:claims`, `smoke:merge`, `smoke:roles`,
+  `smoke:sprint` y `smoke:api`, todo en verde.
+- `npm.cmd run build:web`: compilación de la UI correcta.
+- Sin red real en las pruebas: el chequeo de versión usa `fetch` simulado y
+  `llama-server` es un archivo falso; no se descargó ningún binario ni modelo.

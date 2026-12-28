@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
+import { ModelBrowser } from "./ModelBrowser.js";
 import type {
   HardwareReport,
   HelperConfig,
   HelperConfigPatch,
+  LlamaUpdateInfo,
   LocalModel,
   RuntimeStatus,
 } from "../types.js";
@@ -18,6 +20,7 @@ export function ModelsPanel({
   helper,
   helperConfig,
   helperLogs,
+  llamaUpdate,
   binary,
   logs,
   error,
@@ -26,6 +29,7 @@ export function ModelsPanel({
   analyzing,
   canManage,
   onAnalyze,
+  onCheckUpdate,
   onDownload,
   onCancel,
   onLoad,
@@ -45,6 +49,7 @@ export function ModelsPanel({
   helper: RuntimeStatus | null;
   helperConfig: HelperConfig | null;
   helperLogs: string[];
+  llamaUpdate: LlamaUpdateInfo | null;
   binary: string | null;
   logs: string[];
   error: string | null;
@@ -53,6 +58,7 @@ export function ModelsPanel({
   analyzing: boolean;
   canManage: boolean;
   onAnalyze: () => void;
+  onCheckUpdate: () => void;
   onDownload: (id: string) => void;
   onCancel: (id: string) => void;
   onLoad: (id: string) => void;
@@ -76,6 +82,7 @@ export function ModelsPanel({
   const [helperContext, setHelperContext] = useState("4096");
   const [helperThreads, setHelperThreads] = useState("");
   const [helperAutostart, setHelperAutostart] = useState(false);
+  const [browseTarget, setBrowseTarget] = useState<"model" | "mmproj" | null>(null);
 
   useEffect(() => {
     if (!helperConfig) return;
@@ -95,6 +102,33 @@ export function ModelsPanel({
   const pathReady = ggufPath.trim().toLowerCase().endsWith(".gguf");
   const mmprojReady =
     !mmprojPath.trim() || mmprojPath.trim().toLowerCase().endsWith(".gguf");
+  const update = llamaUpdate;
+  const updateChecking = update?.status === "checking";
+  const updateSummary = !update
+    ? null
+    : update.status === "available"
+      ? `Actualización disponible: ${update.installed ?? "?"} → ${update.latest ?? "?"}`
+      : update.status === "up-to-date"
+        ? `llama.cpp al día${update.installed ? ` (${update.installed})` : ""}`
+        : update.status === "checking"
+          ? "Comprobando actualización de llama.cpp…"
+          : update.status === "not-installed"
+            ? "llama.cpp no instalado"
+            : update.status === "offline"
+              ? "Sin conexión: no se pudo comprobar la actualización"
+              : update.status === "error"
+                ? `Error al comprobar la actualización${update.error ? `: ${update.error}` : ""}`
+                : update.status === "unknown"
+                  ? `Build instalado desconocido${update.latest ? ` (último: ${update.latest})` : ""}`
+                  : null;
+  const updateTone =
+    update?.status === "available"
+      ? "warn"
+      : update?.status === "up-to-date"
+        ? "ok"
+        : update?.status === "error" || update?.status === "offline"
+          ? "bad"
+          : "";
   const helperOptions = models.filter(
     (m) => m.downloaded || (helperModelId !== "" && m.id === helperModelId),
   );
@@ -153,6 +187,16 @@ export function ModelsPanel({
           <div className="muted small">
             llama-server: {binary ? <code>{binary}</code> : "no instalado"}
           </div>
+          {updateSummary && (
+            <div className="row gap wrap">
+              <span className={`pill ${updateTone}`}>{updateSummary}</span>
+              {update?.checkedAt && (
+                <span className="muted small">
+                  comprobado {new Date(update.checkedAt).toLocaleString()}
+                </span>
+              )}
+            </div>
+          )}
 
           <div className="row gap wrap">
             {canManage && (
@@ -168,6 +212,19 @@ export function ModelsPanel({
                   <option value="cuda">cuda</option>
                   <option value="cpu">cpu</option>
                 </select>
+                <button
+                  className="btn"
+                  title="Comprobar si hay una versión más nueva de llama.cpp"
+                  disabled={updateChecking}
+                  onClick={onCheckUpdate}
+                >
+                  {updateChecking ? "Comprobando…" : "Buscar actualización"}
+                </button>
+                {update?.updateAvailable && (
+                  <button className="btn primary" onClick={() => onInstall(backend)}>
+                    Actualizar a {update.latest}
+                  </button>
+                )}
                 <button className="btn" onClick={() => onInstall(backend)}>
                   {binary ? "Reinstalar llama.cpp" : "Descargar llama.cpp"}
                 </button>
@@ -457,6 +514,13 @@ export function ModelsPanel({
                 value={ggufPath}
                 onChange={(e) => setGgufPath(e.target.value)}
               />
+              <button
+                className="btn"
+                title="Buscar un archivo .gguf en este equipo"
+                onClick={() => setBrowseTarget("model")}
+              >
+                Buscar…
+              </button>
             </div>
             <div className="row gap wrap">
               <input
@@ -465,6 +529,13 @@ export function ModelsPanel({
                 value={mmprojPath}
                 onChange={(e) => setMmprojPath(e.target.value)}
               />
+              <button
+                className="btn"
+                title="Buscar el mmproj .gguf en este equipo"
+                onClick={() => setBrowseTarget("mmproj")}
+              >
+                Buscar…
+              </button>
               <button
                 className="btn"
                 disabled={!pathReady || !mmprojReady}
@@ -483,6 +554,28 @@ export function ModelsPanel({
             </p>
           </div>
         )}
+
+        <ModelBrowser
+          open={browseTarget !== null}
+          title={
+            browseTarget === "mmproj"
+              ? "Buscar mmproj (.gguf)"
+              : "Buscar modelo (.gguf)"
+          }
+          initialPath={
+            browseTarget === "mmproj" && mmprojPath.trim()
+              ? mmprojPath.trim()
+              : browseTarget === "model" && ggufPath.trim()
+                ? ggufPath.trim()
+                : undefined
+          }
+          onClose={() => setBrowseTarget(null)}
+          onPick={(picked) => {
+            if (browseTarget === "mmproj") setMmprojPath(picked);
+            else setGgufPath(picked);
+            setBrowseTarget(null);
+          }}
+        />
 
         <div className="custom">
           <div className="section-label">¿No tienes modelo?</div>

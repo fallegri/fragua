@@ -696,6 +696,98 @@ pre {
   margin-left: auto;
 }
 
+/* ---------- model browser ---------- */
+.overlay.browser-overlay {
+  z-index: 60;
+  justify-content: center;
+  align-items: center;
+  padding: 16px;
+}
+
+.browser-card {
+  width: min(660px, 100%);
+  max-height: min(82vh, 740px);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow: hidden;
+}
+
+.browser-card .row.gap {
+  justify-content: flex-start;
+}
+
+.browser-card .input {
+  flex: 1;
+  min-width: 140px;
+  max-width: none;
+}
+
+.browser-card .browser-shortcuts {
+  max-width: 190px;
+}
+
+.browser-path {
+  flex: 1;
+  min-width: 0;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.browser-list {
+  flex: 1;
+  min-height: 180px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #0c0e13;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.browser-entry {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  font-size: 13px;
+}
+
+.browser-entry:hover {
+  background: var(--panel-2);
+}
+
+.browser-icon {
+  width: 18px;
+  text-align: center;
+  flex: none;
+}
+
+.browser-file-name {
+  flex: 1;
+  min-width: 0;
+}
+
+.browser-size {
+  white-space: nowrap;
+  flex: none;
+}
+
 /* ---------- drawer ---------- */
 .notice.compact {
   margin: 0;

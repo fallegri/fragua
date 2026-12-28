@@ -20,6 +20,7 @@ import type {
   HelperConfigPatch,
   Info,
   Item,
+  LlamaUpdateInfo,
   LocalModel,
   Mode,
   ModelInfo,
@@ -43,6 +44,7 @@ export default function App() {
   const [runtime, setRuntime] = useState<RuntimeStatus | null>(null);
   const [helper, setHelper] = useState<RuntimeStatus | null>(null);
   const [helperConfig, setHelperConfig] = useState<HelperConfig | null>(null);
+  const [llamaUpdate, setLlamaUpdate] = useState<LlamaUpdateInfo | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
   const [helperLogs, setHelperLogs] = useState<string[]>([]);
   const [streaming, setStreaming] = useState(false);
@@ -90,6 +92,7 @@ export default function App() {
     setRuntime(res.runtime);
     setHelper(res.helper);
     setHelperConfig(res.helperConfig);
+    setLlamaUpdate(res.llamaUpdate ?? next.llamaUpdate ?? null);
     setInfo(next);
   }, []);
 
@@ -142,6 +145,7 @@ export default function App() {
         setRuntime(i.runtime);
         setHelper(i.helper);
         setHelperConfig(i.helperConfig);
+        setLlamaUpdate(m.llamaUpdate ?? i.llamaUpdate ?? null);
         setModel((prev) => prev || i.defaultModel);
         setAllModels(m.models);
         setLocalModels(m.local);
@@ -184,6 +188,8 @@ export default function App() {
         });
       } else if (event.type === "helper_log") {
         setHelperLogs((prev) => [...prev.slice(-199), event.line]);
+      } else if (event.type === "llama_update") {
+        setLlamaUpdate(event.update);
       } else {
         setLogs((prev) => [...prev.slice(-199), event.line]);
       }
@@ -466,6 +472,17 @@ export default function App() {
       await api.installBinary(backend);
     } catch (err) {
       setPanelError((err as Error).message);
+    }
+  };
+
+  const checkLlamaUpdate = async () => {
+    setPanelError(null);
+    try {
+      const res = await api.checkLlamaUpdate();
+      setLlamaUpdate(res.llamaUpdate);
+    } catch (err) {
+      setPanelError((err as Error).message);
+      void refreshModels().catch(() => undefined);
     }
   };
 
@@ -945,6 +962,7 @@ export default function App() {
         helper={helper}
         helperConfig={helperConfig}
         helperLogs={helperLogs}
+        llamaUpdate={llamaUpdate}
         binary={info?.binary ?? null}
         logs={logs}
         error={panelError}
@@ -953,6 +971,7 @@ export default function App() {
         analyzing={analyzing}
         canManage={canManageModels}
         onAnalyze={() => void analyzeHardware()}
+        onCheckUpdate={() => void checkLlamaUpdate()}
         onDownload={(id) => {
           setPanelError(null);
           setLocalModels((prev) =>

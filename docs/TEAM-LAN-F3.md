@@ -117,6 +117,7 @@ de 8 KB. El texto completo queda en `.fragua/uploads/` para `read_file`.
 | **F3.4** | `mmproj` en el runtime del servidor: Qwen3-VL desde el catálogo, visión local y descarga conjunta modelo + proyector | ✅ |
 | **F3.5** | Companion WebSocket (F5): sin puertos abiertos, IPs dinámicas | ⏳ |
 | **F3.6** | Cargador dual: modelo principal en GPU + ayudante en RAM/CPU (`-ngl 0 --threads`), `helper/<id>` y tool `ask_helper` | ✅ |
+| **F3.7** | Comprobación de actualización de llama.cpp al iniciar (con aviso y botón) y buscador de GGUF/`mmproj` en el equipo servidor | ✅ |
 
 Orden recomendado: **F3.1 → F3.2 → F3.3 → F3.4**. Así el dev de frontend puede
 probar su Qwen3-VL en su PC en cuanto termine F3.2, F3.3 añade los PDFs
@@ -161,8 +162,9 @@ clave, y marcar el modelo como «visión». El modelo aparecerá como
 Si el modelo va a vivir en la máquina del servidor, ya no hace falta arrancarlo
 a mano: **⚙ Modelos locales → Qwen3-VL 4B → Descargar**. Fragua baja el GGUF y
 el `mmproj`, arranca `llama-server --model … --mmproj … --jinja` y publica el
-modelo como `local/qwen3-vl-4b-q4` con visión. Para un GGUF ya descargado, pega
-la ruta del modelo y del `mmproj` en «Usar un modelo ya descargado».
+modelo como `local/qwen3-vl-4b-q4` con visión. Para un GGUF ya descargado, usa
+**Buscar…** (explorador del equipo servidor) o pega la ruta del modelo y del
+`mmproj` en «Usar un modelo ya descargado».
 
 ### F3.6: cargador dual y ayudante en RAM
 
@@ -197,6 +199,28 @@ una tool más (sin `run_bash`).
 Defaults aprobados: cualquier GGUF instalado, contexto 4096, hilos = mitad de
 los lógicos, puerto libre desde 8124, sin `mmproj`, `autostart` desactivado.
 El apagado del servidor descarga ambos runtimes (`runtime.unloadAll()`).
+
+### F3.7: actualización de llama.cpp y buscador de GGUF
+
+- **Comprobación al iniciar**: al arrancar el servidor se consulta en segundo
+  plano (timeout corto, sin bloquear) el último release de llama.cpp compatible
+  con SO/arquitectura y se compara con el build detectado en la ruta
+  (`bin/<tag>-<backend>/`). Sin internet queda `offline`; nunca rompe el
+  arranque. Se desactiva con `FRAGUA_UPDATE_CHECK=off`.
+- **Estado y acciones**: `llamaUpdate` (`idle`, `checking`, `up-to-date`,
+  `available`, `not-installed`, `unknown`, `offline`, `error`) se expone en
+  `/api/info` y `/api/models` y por SSE (`llama_update`). `POST
+  /api/models/binary/check-update` fuerza la comprobación (owner/admin); tras
+  instalar/actualizar llama.cpp se vuelve a comprobar. En la tarjeta
+  **Principal (GPU)** se muestra el estado y los botones «Buscar actualización»
+  y «Actualizar a …» (los miembros solo ven el estado).
+- **Buscador**: `GET /api/models/browse?path=…` (owner/admin) lista unidades,
+  accesos rápidos (Inicio, Descargas, Escritorio, Documentos, Modelos de
+  Fragua, LM Studio, Workspace), carpetas y archivos `.gguf` con tamaño (máx.
+  500 entradas con aviso de truncado). Solo devuelve metadatos; no lee el
+  contenido. En «Usar un modelo ya descargado», **Buscar…** abre un modal para
+  elegir el GGUF y, en otro campo, el `mmproj`; el archivo se sigue usando en
+  su sitio.
 
 ### Tamaño según GPU del cliente
 
@@ -239,6 +263,12 @@ El apagado del servidor descarga ambos runtimes (`runtime.unloadAll()`).
       `helper/...`; permisos owner/admin y panel en modo lectura para miembros;
       SSE `helper_status`/`helper_log`; apagado dual. Verificado con
       `smoke:runtime` y `smoke:helper` (supervisor falso, sin binario real).
+- [x] F3.7: build detectado desde la ruta; chequeo con fetch simulado
+      (disponible, al día, offline, error HTTP, desconocido, no instalado);
+      `/api/info` y `/api/models` exponen `llamaUpdate`; SSE `llama_update`;
+      permisos owner/admin en `check-update` y `browse`; explorador lista
+      carpetas y `.gguf` con tamaño y rechaza rutas inexistentes. Verificado
+      con `smoke:models` y `smoke:security`; `check` y `build:web` en verde.
 
 ## 8b. Implementación (estado)
 
@@ -289,6 +319,22 @@ Archivos principales:
   - `scripts/smoke-runtime.ts`, `scripts/smoke-helper.ts`: argumentos, config
     dual, supervisor falso, API, permisos, persistencia, SSE, registro
     `helper/<id>` y tool `ask_helper`.
+  - F3.7:
+    - `packages/runtime/src/binary.ts`: `buildFromBinaryPath()`,
+      `isNewerLlamaBuild()`, `checkLlamaUpdate()` y `fetch` inyectable en
+      `findRelease()`/`installLlamaServer()`.
+    - `packages/runtime/src/manager.ts`: `RuntimeEvent` incluye `llama_update`
+      y `resolveBinary()`.
+    - `apps/server/src/state.ts` / `index.ts`: `llamaUpdate`,
+      `checkLlamaUpdate()` deduplicado, aviso al iniciar (salvo
+      `FRAGUA_UPDATE_CHECK=off`).
+    - `apps/server/src/model-browser.ts` y `routes.ts`:
+      `GET /api/models/browse`, `POST /api/models/binary/check-update`,
+      `llamaUpdate` en `/api/info` y `/api/models`.
+    - `apps/web/src/components/ModelBrowser.tsx`, `ModelsPanel.tsx`, `App.tsx`,
+      `api.ts`, `types.ts`, `styles.css`: aviso/botones de actualización y
+      modal de búsqueda de GGUF/`mmproj`.
+    - `scripts/smoke-models.ts`, `scripts/smoke-security.ts`: cobertura nueva.
 
 Notas de comportamiento:
 

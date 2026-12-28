@@ -35,6 +35,18 @@ const server = serve({ fetch: app.fetch, port, hostname: host }, (info) => {
   );
 });
 
+// Al iniciar el servicio se busca en segundo plano si hay un llama.cpp más
+// nuevo. Si no hay internet queda como «offline» sin afectar al arranque.
+const updateCheckRaw =
+  process.env.FRAGUA_UPDATE_CHECK ?? process.env.CODEAI_UPDATE_CHECK ?? "";
+if (!/^(0|off|false|no)$/i.test(updateCheckRaw.trim())) {
+  void state.checkLlamaUpdate().then((update) => {
+    console.log(
+      `llama.cpp check → ${update.status}${update.error ? ` (${update.error})` : ""}`,
+    );
+  });
+}
+
 function lanUrls(bindHost: string, port: number): string[] {
   if (bindHost !== "0.0.0.0" && bindHost !== "::") return [];
   const urls: string[] = [];

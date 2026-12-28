@@ -214,6 +214,7 @@ try {
     ["unload", "/api/models/unload", undefined],
     ["custom", "/api/models/custom", { repo: "x/y" }],
     ["import", "/api/models/import", { path: "C:/no/existe.gguf" }],
+    ["binary/check-update", "/api/models/binary/check-update", undefined],
     ["binary/install", "/api/models/binary/install", { backend: "cpu" }],
   ] as [string, string, unknown?][]) {
     const res = await fetch(`${base}${url}`, {
@@ -229,6 +230,11 @@ try {
     headers: { cookie: bob.cookie },
   });
   check("member no puede borrar modelos (403)", bobModelDelete.status === 403, String(bobModelDelete.status));
+  const bobBrowse = await fetch(`${base}/api/models/browse`, {
+    headers: { cookie: bob.cookie },
+  });
+  check("member no puede explorar archivos del servidor (403)", bobBrowse.status === 403, String(bobBrowse.status));
+  await bobBrowse.text();
 
   // --- Owner sí puede; validación de PATCH config -------------------------
   const badField = await fetch(`${base}/api/config`, {
