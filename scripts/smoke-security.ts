@@ -1,7 +1,16 @@
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { serve } from "@hono/node-server";
+import { isCredentialEnvKey, withoutCredentials } from "@fragua/core";
+import { configureSqlite } from "../packages/core/src/sqlite.js";
+import {
+  ApiError,
+  classifyAgentError,
+  classifyHttpError,
+  classifyNetworkError,
+} from "../apps/web/src/errors.js";
 
 const PORT = 7320;
 const home = await mkdtemp(path.join(tmpdir(), "fragua-sec-home-"));
@@ -85,6 +94,172 @@ async function inviteAs(cookie: string, email?: string, role?: string) {
 const json = (res: Response) => res.json() as Promise<Record<string, unknown>>;
 
 try {
+  // --- F4: scrub de credenciales en el entorno -----------------------------
+  const cleaned = withoutCredentials({
+    PATH: "x",
+    HOME: "h",
+    USERPROFILE: "u",
+    TEMP: "t",
+    FRAGUA_HOME: "fh",
+    FRAGUA_CONFIG: "fc",
+    OPENAI_API_KEY: "a",
+    ANTHROPIC_API_KEY: "b",
+    OPENROUTER_API_KEY: "c",
+    GEMINI_API_KEY: "d",
+    MISTRAL_API_KEY: "e",
+    AWS_ACCESS_KEY_ID: "f",
+    AWS_SECRET_ACCESS_KEY: "g",
+    AWS_SESSION_TOKEN: "h",
+    AZURE_OPENAI_API_KEY: "i",
+    GOOGLE_APPLICATION_CREDENTIALS: "j",
+    GITHUB_TOKEN: "k",
+    GH_TOKEN: "l",
+    GH_ENTERPRISE_TOKEN: "m",
+    NPM_TOKEN: "n",
+    FRAGUA_GITHUB_TOKEN: "o",
+    CODEAI_GITHUB_TOKEN: "p",
+    JWT_SECRET: "q",
+    SESSION_SECRET: "r",
+    DATABASE_URL: "postgres://user:pass@host/db",
+    REDIS_URL: "redis://:pass@host",
+    MONGO_URI: "mongodb://user:pass@host",
+    FRAGUA_API_KEY: "s",
+    MY_SERVICE_PASSWORD: "u",
+    DOCKER_AUTH_CONFIG: "v",
+    "npm_config_//registry.npmjs.org/:_authToken": "w",
+  } as NodeJS.ProcessEnv);
+  const kept = ["PATH", "HOME", "USERPROFILE", "TEMP", "FRAGUA_HOME", "FRAGUA_CONFIG"];
+  const removed = [
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GEMINI_API_KEY",
+    "MISTRAL_API_KEY",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AZURE_OPENAI_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "NPM_TOKEN",
+    "FRAGUA_GITHUB_TOKEN",
+    "CODEAI_GITHUB_TOKEN",
+    "JWT_SECRET",
+    "SESSION_SECRET",
+    "DATABASE_URL",
+    "REDIS_URL",
+    "MONGO_URI",
+    "FRAGUA_API_KEY",
+    "MY_SERVICE_PASSWORD",
+    "DOCKER_AUTH_CONFIG",
+    "npm_config_//registry.npmjs.org/:_authToken",
+  ];
+  check(
+    "env: withoutCredentials quita proveedores, nube y secretos",
+    kept.every((k) => cleaned[k] !== undefined) &&
+      removed.every((k) => !(k in cleaned)),
+    Object.keys(cleaned).join(", "),
+  );
+  check(
+    "env: isCredentialEnvKey no confunde variables normales",
+    isCredentialEnvKey("OPENAI_API_KEY") &&
+      isCredentialEnvKey("AWS_SECRET_ACCESS_KEY") &&
+      isCredentialEnvKey("apiKey") &&
+      !isCredentialEnvKey("PATH") &&
+      !isCredentialEnvKey("FRAGUA_HOME") &&
+      !isCredentialEnvKey("MONKEY") &&
+      !isCredentialEnvKey("TOKENIZERS_PARALLELISM"),
+  );
+
+  // --- F4: WAL + busy_timeout en SQLite ------------------------------------
+  // journal_mode es persistente en el archivo; busy_timeout es por conexión.
+  for (const name of ["team.db", "sessions.db"]) {
+    const db = new DatabaseSync(path.join(home, name));
+    const row = db.prepare("PRAGMA journal_mode").get() as { journal_mode?: string };
+    db.close();
+    check(
+      `sqlite: ${name} usa WAL`,
+      row.journal_mode?.toLowerCase() === "wal",
+      String(row.journal_mode),
+    );
+  }
+  const probeDb = new DatabaseSync(":memory:");
+  configureSqlite(probeDb);
+  const probeTimeout = probeDb.prepare("PRAGMA busy_timeout").get() as { timeout?: number };
+  const probeFk = probeDb.prepare("PRAGMA foreign_keys").get() as { foreign_keys?: number };
+  probeDb.close();
+  check(
+    "sqlite: configureSqlite activa busy_timeout y foreign_keys",
+    (probeTimeout.timeout ?? 0) >= 5000 && probeFk.foreign_keys === 1,
+    `${probeTimeout.timeout} / ${probeFk.foreign_keys}`,
+  );
+
+  // --- F4: diagnóstico de errores en la UI ---------------------------------
+  const ui401 = classifyHttpError(401, "no autenticado", "Unauthorized", "/api/sessions");
+  check(
+    "errores UI: 401 de sesión explica que caducó",
+    ui401.kind === "auth" && /sesión ha caducado/i.test(ui401.message),
+    ui401.message,
+  );
+  const uiLogin = classifyHttpError(401, "credenciales inválidas", "Unauthorized", "/api/auth/login");
+  check(
+    "errores UI: 401 de login conserva el mensaje de la API",
+    uiLogin.kind === "auth" && uiLogin.message === "credenciales inválidas",
+    uiLogin.message,
+  );
+  const ui403 = classifyHttpError(403, "solo el owner puede...", "Forbidden", "/api/config");
+  check(
+    "errores UI: 403 conserva detalle o da mensaje de permiso",
+    ui403.kind === "forbidden" && ui403.message === "solo el owner puede...",
+  );
+  const ui404 = classifyHttpError(404, "", "Not Found", "/api/x");
+  check("errores UI: 404 sin cuerpo da mensaje legible", ui404.kind === "not_found" && Boolean(ui404.message));
+  const ui409 = classifyHttpError(409, "", "Conflict", "/api/x");
+  check("errores UI: 409 se clasifica como conflicto", ui409.kind === "conflict");
+  const ui429 = classifyHttpError(429, "", "Too Many Requests", "/api/x");
+  check("errores UI: 429 se clasifica como límite", ui429.kind === "rate_limit");
+  const ui500 = classifyHttpError(500, "boom", "Server Error", "/api/x");
+  check(
+    "errores UI: 500 muestra error del servidor con código",
+    ui500.kind === "server" && ui500.message.includes("500") && ui500.message.includes("boom"),
+  );
+  const ui418 = classifyHttpError(418, "", "I'm a teapot", "/api/x");
+  check("errores UI: otros HTTP conservan el código", ui418.kind === "http" && ui418.message.includes("418"));
+
+  const offline = classifyNetworkError(new TypeError("Failed to fetch"), { online: true });
+  check(
+    "errores UI: fetch rechazado → servidor apagado (no 'Failed to fetch')",
+    offline.kind === "offline" && /servidor/i.test(offline.message) && !/failed to fetch/i.test(offline.message),
+    offline.message,
+  );
+  const offlineNet = classifyNetworkError(new TypeError("Failed to fetch"), { online: false });
+  check(
+    "errores UI: sin red → aviso de conexión",
+    offlineNet.kind === "offline" && /sin conexión/i.test(offlineNet.message),
+  );
+  const streamErr = classifyNetworkError(new Error("socket hang up"), { stream: true });
+  check(
+    "errores UI: corte durante streaming se explica",
+    streamErr.kind === "offline" && /se perdió la conexión/i.test(streamErr.message),
+  );
+  const timeoutErr = classifyNetworkError(Object.assign(new Error("aborted"), { name: "AbortError" }));
+  check("errores UI: timeout se clasifica como timeout", timeoutErr.kind === "timeout");
+  const apiErr = new ApiError("offline", "x");
+  check("errores UI: ApiError conserva kind", apiErr instanceof Error && apiErr.kind === "offline");
+  const agentNet = classifyAgentError("fetch failed");
+  check(
+    "errores UI: error SSE de red explica modelo/servidor no disponible",
+    /modelo/i.test(agentNet) && /no está disponible/i.test(agentNet) && !/fetch failed/i.test(agentNet),
+  );
+  const agentKey = classifyAgentError("401 Unauthorized: invalid api key");
+  check("errores UI: error SSE de API key pide revisar Mi IA", /API key/i.test(agentKey) && /Mi IA/i.test(agentKey));
+  check(
+    "errores UI: error SSE desconocido se conserva",
+    classifyAgentError("detalle concreto del agente") === "detalle concreto del agente",
+  );
+
   // --- Bootstrap y configuración sin secretos ------------------------------
   const configBefore = await json(await fetch(`${base}/api/config`));
   const configText = JSON.stringify(configBefore);

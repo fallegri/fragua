@@ -3,6 +3,7 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { OpenAIProvider } from "./provider/openai.js";
+import { configureSqlite } from "./sqlite.js";
 import { AnthropicProvider } from "./provider/anthropic.js";
 import type { Provider } from "./types.js";
 
@@ -84,10 +85,9 @@ export class UserProviderStore {
   constructor(file: string, secret: string) {
     mkdirSync(path.dirname(file), { recursive: true });
     this.db = new DatabaseSync(file);
+    configureSqlite(this.db);
     this.cipherKey = createHash("sha256").update(`fragua:user-providers:${secret}`).digest();
     this.db.exec(`
-      PRAGMA foreign_keys = ON;
-
       CREATE TABLE IF NOT EXISTS user_providers (
         id         TEXT PRIMARY KEY,
         user_id    TEXT NOT NULL,

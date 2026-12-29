@@ -224,8 +224,9 @@ npm run smoke         # tools: read/write/edit/glob/grep/bash + path jail
 npm run smoke:runtime # catálogo, args de llama-server, mmproj, store y runtime dual
 npm run smoke:helper  # ayudante en RAM: API, permisos, SSE, helper/<id> y ask_helper
 npm run smoke:models  # actualización de llama.cpp (progreso/SSE/reinicio), buscador de GGUF y parar servicio
-npm run smoke:agent   # loop del agente, plan/build y aprobaciones (LLM simulado)
-npm run smoke:api     # API + SSE + persistencia + Mi IA + PDF/visión de punta a punta
+npm run smoke:agent   # loop del agente, plan/build, AGENTS.md y aprobaciones (LLM simulado)
+npm run smoke:security # auth/roles, CORS, rate-limit, scrub de credenciales, WAL y errores UI
+npm run smoke:api     # API + SSE + persistencia + AGENTS.md + Mi IA + PDF/visión de punta a punta
 npm run check        # todo lo anterior
 npm run build:web    # UI estática; el server la sirve en :7317
 ```
@@ -250,13 +251,25 @@ npm run build:web    # UI estática; el server la sirve en :7317
 | F3.8 · Progreso de actualización + dashboard + detener/parar servicio | ✅ |
 | F3.9 · Chat compartido por proyecto (miembros ven y escriben en la misma sesión) | ✅ |
 | F3.10 · Endpoint de modelos locales publicado con la IP de LAN detectada | ✅ |
+| F4 · Fundaciones y seguridad (scrub de credenciales, WAL, `AGENTS.md`, rutas modulares, errores UI) | ✅ |
 
 ## Notas
 
 - Los tests usan un LLM simulado; no requieren claves ni GPU.
 - El workspace por defecto es el directorio desde el que arranca el server.
 - El `run_bash` no está enjaulado: ejecuta en el workspace pero con los permisos
-  del usuario. Requiere aprobación en modo build.
+  del usuario. Requiere aprobación en modo build. Su entorno no hereda
+  credenciales (`OPENAI_API_KEY`, `AWS_*`, `DATABASE_URL`, tokens, …).
+- **`AGENTS.md`**: se descubren instrucciones en `<FRAGUA_HOME>/AGENTS.md`
+  (global), desde la raíz git hasta el workspace y en subdirectorios del
+  workspace (hasta profundidad 2, sin `node_modules` ni carpetas ocultas).
+  Límites: 16 KiB por archivo y 24 000 caracteres en total. Se inyectan en el
+  prompt del agente, pero no pueden desactivar el modo plan/build, los permisos
+  ni las restricciones de seguridad.
+- Las bases SQLite (`sessions.db`, `team.db`) usan **WAL** con
+  `busy_timeout = 5000` para lecturas y escrituras concurrentes.
+- La UI distingue servidor apagado/fuera de LAN, sesión caducada, permisos,
+  límites y errores del servidor en lugar de mostrar `Failed to fetch`.
 
 ## Licencia
 

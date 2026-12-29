@@ -1,3 +1,4 @@
+import { ApiError, classifyHttpError, classifyNetworkError } from "./errors.js";
 import type {
   AgentEvent,
   AuditEntry,
@@ -40,16 +41,40 @@ import type {
   UserProviderModel,
 } from "./types.js";
 
+function browserOnline(): boolean | undefined {
+  return typeof navigator !== "undefined" && typeof navigator.onLine === "boolean"
+    ? navigator.onLine
+    : undefined;
+}
+
+/** Avisa a la UI cuando el servidor responde 401 por sesión ausente/caducada. */
+function notifyUnauthorized(path: string, status: number, bodyMessage: string): void {
+  if (status !== 401 || path.startsWith("/api/auth/")) return;
+  if (bodyMessage && !/^no autenticado$/i.test(bodyMessage)) return;
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("fragua:unauthorized"));
+  }
+}
+
 async function json<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    // Con FormData el navegador debe poner el boundary: si forzamos
-    // application/json el multipart se rompe.
-    headers: init?.body instanceof FormData ? {} : { "content-type": "application/json" },
-    ...init,
-  });
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      // Con FormData el navegador debe poner el boundary: si forzamos
+      // application/json el multipart se rompe.
+      headers: init?.body instanceof FormData ? {} : { "content-type": "application/json" },
+      ...init,
+    });
+  } catch (err) {
+    const info = classifyNetworkError(err, { online: browserOnline() });
+    throw new ApiError(info.kind, info.message);
+  }
   if (!res.ok) {
     const text = await res.text().catch(() => "");
-    throw new Error(errorMessage(text) || `${res.status} ${res.statusText}`);
+    const bodyMessage = errorMessage(text);
+    notifyUnauthorized(path, res.status, bodyMessage);
+    const info = classifyHttpError(res.status, bodyMessage, res.statusText, path);
+    throw new ApiError(info.kind, info.message, res.status);
   }
   return (await res.json()) as T;
 }
@@ -407,13 +432,23 @@ export async function streamChat(
   },
   onEvent: (event: AgentEvent) => void,
 ): Promise<void> {
-  const res = await fetch(`/api/sessions/${sessionId}/chat`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
+  const path = `/api/sessions/${sessionId}/chat`;
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  } catch (err) {
+    const info = classifyNetworkError(err, { online: browserOnline() });
+    throw new ApiError(info.kind, info.message);
+  }
   if (!res.ok || !res.body) {
-    throw new Error(errorMessage(await res.text().catch(() => "")) || `HTTP ${res.status}`);
+    const bodyMessage = errorMessage(await res.text().catch(() => ""));
+    notifyUnauthorized(path, res.status, bodyMessage);
+    const info = classifyHttpError(res.status, bodyMessage, res.statusText, path);
+    throw new ApiError(info.kind, info.message, res.status);
   }
 
   const reader = res.body.getReader();
@@ -421,7 +456,14 @@ export async function streamChat(
   let buffer = "";
 
   while (true) {
-    const { done, value } = await reader.read();
+    let chunk: ReadableStreamReadResult<Uint8Array>;
+    try {
+      chunk = await reader.read();
+    } catch (err) {
+      const info = classifyNetworkError(err, { stream: true, online: browserOnline() });
+      throw new ApiError(info.kind, info.message);
+    }
+    const { done, value } = chunk;
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
 

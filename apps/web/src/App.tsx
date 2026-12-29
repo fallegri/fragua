@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, streamChat } from "./api.js";
+import { classifyAgentError } from "./errors.js";
 import { AuthScreen } from "./components/AuthScreen.js";
 import { Chat } from "./components/Chat.js";
 import { ClaimsPanel } from "./components/ClaimsPanel.js";
@@ -69,6 +70,7 @@ export default function App() {
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [panelError, setPanelError] = useState<string | null>(null);
+  const [connectionLost, setConnectionLost] = useState(false);
   const [hardware, setHardware] = useState<HardwareReport | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [auth, setAuth] = useState<AuthState | null>(null);
@@ -192,6 +194,18 @@ export default function App() {
     })();
   }, []);
 
+  // La cookie de sesión caducó o se invalidó en el servidor: volver al acceso.
+  useEffect(() => {
+    const onUnauthorized = () => {
+      setAnon(false);
+      setAuth((prev) => (prev?.user ? { ...prev, user: null } : prev));
+      setConnectionLost(false);
+      setError("Tu sesión ha caducado o se cerró en el servidor. Inicia sesión de nuevo.");
+    };
+    window.addEventListener("fragua:unauthorized", onUnauthorized);
+    return () => window.removeEventListener("fragua:unauthorized", onUnauthorized);
+  }, []);
+
   useEffect(() => {
     if (!active) return;
     void (async () => {
@@ -225,6 +239,8 @@ export default function App() {
   useEffect(() => {
     if (!active) return;
     const source = new EventSource("/api/models/events");
+    source.onopen = () => setConnectionLost(false);
+    source.onerror = () => setConnectionLost(true);
     source.onmessage = (message) => {
       let event: RuntimeEvent;
       try {
@@ -473,7 +489,10 @@ export default function App() {
           });
           break;
         case "error":
-          setItems((prev) => [...prev, { kind: "error", message: event.message }]);
+          setItems((prev) => [
+            ...prev,
+            { kind: "error", message: classifyAgentError(event.message) },
+          ]);
           break;
         case "done":
           break;
@@ -866,11 +885,16 @@ export default function App() {
       <AuthScreen
         bootstrap={auth.bootstrap}
         invite={new URLSearchParams(window.location.search).get("invite")}
+        sessionNotice={error}
         onAuthed={(user) => {
           setAuth({ ...auth, user });
           setAnon(false);
+          setError(null);
         }}
-        onContinueLocal={() => setAnon(true)}
+        onContinueLocal={() => {
+          setAnon(true);
+          setError(null);
+        }}
       />
     );
   }
@@ -1078,6 +1102,15 @@ export default function App() {
             )}
           </div>
         </header>
+
+        {connectionLost && (
+          <div className="error-banner">
+            Servidor de Fragua no disponible: se perdió la conexión con el servidor. Reintentando…
+            <button className="btn small" onClick={() => window.location.reload()}>
+              Recargar
+            </button>
+          </div>
+        )}
 
         {allModels.length === 0 && (
           <div className="notice">

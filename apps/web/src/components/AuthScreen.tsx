@@ -5,11 +5,14 @@ import type { User } from "../types.js";
 export function AuthScreen({
   bootstrap,
   invite,
+  sessionNotice,
   onAuthed,
   onContinueLocal,
 }: {
   bootstrap: boolean;
   invite?: string | null;
+  /** Aviso externo (p. ej. sesión caducada o servidor caído al arrancar). */
+  sessionNotice?: string | null;
   onAuthed: (user: User) => void;
   onContinueLocal: () => void;
 }) {
@@ -98,7 +101,9 @@ export function AuthScreen({
           />
         )}
 
-        {error && <div className="error-text small">{error}</div>}
+        {(error || sessionNotice) && (
+          <div className="error-text small">{error ?? sessionNotice}</div>
+        )}
 
         <button className="btn primary" type="submit" disabled={loading}>
           {loading

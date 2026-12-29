@@ -1,18 +1,30 @@
 import { createServer } from "node:http";
 
+export interface MockLlmOptions {
+  /** Se invoca con cada cuerpo recibido (pruebas que inspeccionan el prompt). */
+  onRequest?: (payload: {
+    messages?: { role: string; content?: unknown }[];
+    [key: string]: unknown;
+  }) => void;
+}
+
 /**
  * Minimal OpenAI-compatible streaming endpoint for tests.
  * Turn 1: emits a `write_file` tool call. Turn 2: emits final text.
  */
-export function startMockLlm(port: number): Promise<ReturnType<typeof createServer>> {
+export function startMockLlm(
+  port: number,
+  opts: MockLlmOptions = {},
+): Promise<ReturnType<typeof createServer>> {
   return new Promise((resolve) => {
     const server = createServer((req, res) => {
       let body = "";
       req.on("data", (chunk) => (body += chunk));
       req.on("end", () => {
         const payload = JSON.parse(body || "{}") as {
-          messages?: { role: string }[];
+          messages?: { role: string; content?: unknown }[];
         };
+        opts.onRequest?.(payload);
         const messages = payload.messages ?? [];
         const last = messages[messages.length - 1];
         res.writeHead(200, { "content-type": "text/event-stream" });

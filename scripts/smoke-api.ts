@@ -1,4 +1,4 @@
-import { mkdtemp, writeFile, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -31,7 +31,23 @@ await writeFile(
   }),
 );
 
-const llm = await startMockLlm(LLM_PORT);
+// F4: AGENTS.md global (home), del proyecto (workspace) y uno ignorado en
+// node_modules; el mock captura el prompt de sistema enviado al modelo.
+const llmSystems: string[] = [];
+const llm = await startMockLlm(LLM_PORT, {
+  onRequest: (payload) => {
+    for (const m of payload.messages ?? []) {
+      if (m.role === "system" && typeof m.content === "string") llmSystems.push(m.content);
+    }
+  },
+});
+await writeFile(path.join(home, "AGENTS.md"), "REGLA_GLOBAL_F4: responde en español.");
+await writeFile(path.join(workspace, "AGENTS.md"), "REGLA_PROYECTO_F4: usa nombres en kebab-case.");
+await mkdir(path.join(workspace, "node_modules", "ruido"), { recursive: true });
+await writeFile(
+  path.join(workspace, "node_modules", "ruido", "AGENTS.md"),
+  "REGLA_RUIDO_F4: no debe llegar al prompt.",
+);
 /** Endpoint que hace de modelo VL: guarda el último cuerpo y responde texto. */
 let lastVisionRequest: Record<string, unknown> | null = null;
 const visionLlm = createServer((req, res) => {
@@ -129,6 +145,21 @@ try {
 
   const file = await readFile(path.join(workspace, "out.txt"), "utf8");
   check("archivo escrito por el agente", file === "hola", file);
+
+  const systemPrompt = llmSystems[0] ?? "";
+  check(
+    "AGENTS.md: global y de proyecto llegan al prompt",
+    systemPrompt.includes("REGLA_GLOBAL_F4") && systemPrompt.includes("REGLA_PROYECTO_F4"),
+  );
+  check(
+    "AGENTS.md: node_modules no llega al prompt",
+    llmSystems.every((s) => !s.includes("REGLA_RUIDO_F4")),
+  );
+  check(
+    "AGENTS.md: orden global antes que proyecto",
+    systemPrompt.indexOf("REGLA_GLOBAL_F4") >= 0 &&
+      systemPrompt.indexOf("REGLA_GLOBAL_F4") < systemPrompt.indexOf("REGLA_PROYECTO_F4"),
+  );
 
   const detail = (await (await fetch(`${base}/api/sessions/${sessionId}`)).json()) as {
     messages: { role: string }[];

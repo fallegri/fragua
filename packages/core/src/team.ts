@@ -3,6 +3,7 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { homeDir } from "./config.js";
+import { configureSqlite } from "./sqlite.js";
 import { defaultBranch, initProjectRepo } from "./worktree.js";
 
 export type ProjectRole = "owner" | "admin" | "member";
@@ -276,9 +277,8 @@ export class TeamStore {
   constructor(file: string) {
     mkdirSync(path.dirname(file), { recursive: true });
     this.db = new DatabaseSync(file);
+    configureSqlite(this.db);
     this.db.exec(`
-      PRAGMA foreign_keys = ON;
-
       CREATE TABLE IF NOT EXISTS users (
         id            TEXT PRIMARY KEY,
         email         TEXT NOT NULL UNIQUE,

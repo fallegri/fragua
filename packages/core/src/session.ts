@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { configureSqlite } from "./sqlite.js";
 import type { ChatMessage, Mode } from "./types.js";
 
 export type SessionStatus = "open" | "running" | "review" | "merged" | "discarded";
@@ -44,6 +45,7 @@ export class SessionStore {
   constructor(file: string) {
     mkdirSync(path.dirname(file), { recursive: true });
     this.db = new DatabaseSync(file);
+    configureSqlite(this.db, { foreignKeys: false });
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY,
