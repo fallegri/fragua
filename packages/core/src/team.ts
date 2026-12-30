@@ -190,6 +190,44 @@ export interface AuditEntry {
   detail: string;
 }
 
+/** Fila de `llm_routing_events` (F5): auditoría del Circuit Breaker. */
+export interface LlmRoutingEvent {
+  id: string;
+  projectId: string | null;
+  sessionId: string | null;
+  userId: string | null;
+  taskId: string | null;
+  phase: "design" | "code" | "ocr" | "speech";
+  localAttempts: number;
+  escalated: boolean;
+  escalationReason: "lint_error" | "type_error" | "test_failure" | "none";
+  modelUsed: string;
+  tokensIn: number;
+  tokensOut: number;
+  createdAt: string;
+}
+
+export interface LlmRoutingEventInput {
+  projectId?: string | null;
+  sessionId?: string | null;
+  userId?: string | null;
+  taskId?: string | null;
+  phase?: "design" | "code" | "ocr" | "speech";
+  localAttempts: number;
+  escalated: boolean;
+  escalationReason: "lint_error" | "type_error" | "test_failure" | "none";
+  modelUsed: string;
+  tokensIn?: number;
+  tokensOut?: number;
+}
+
+export interface LlmRoutingStats {
+  total: number;
+  escalated: number;
+  escalationRate: number;
+  byReason: Record<string, number>;
+}
+
 /** Estado de un merge request en la cola (F2.3). */
 export type MergeStatus =
   | "open"
@@ -418,6 +456,26 @@ export class TeamStore {
         UNIQUE (project_id, number)
       );
       CREATE INDEX IF NOT EXISTS idx_sprints_project ON sprints(project_id, number);
+
+      CREATE TABLE IF NOT EXISTS llm_routing_events (
+        id                TEXT PRIMARY KEY,
+        project_id        TEXT,
+        session_id        TEXT,
+        user_id           TEXT,
+        task_id           TEXT,
+        phase             TEXT NOT NULL DEFAULT 'code',
+        local_attempts    INTEGER NOT NULL DEFAULT 0,
+        escalated         INTEGER NOT NULL DEFAULT 0,
+        escalation_reason TEXT NOT NULL DEFAULT 'none',
+        model_used        TEXT NOT NULL DEFAULT '',
+        tokens_in         INTEGER NOT NULL DEFAULT 0,
+        tokens_out        INTEGER NOT NULL DEFAULT 0,
+        created_at        TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_routing_session
+        ON llm_routing_events(session_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_routing_project
+        ON llm_routing_events(project_id, created_at);
     `);
 
     // Migración: DBs creadas antes de token_version.
@@ -1519,6 +1577,107 @@ export class TeamStore {
            FROM audit_log ORDER BY id DESC LIMIT ?`,
       )
       .all(capped) as unknown as AuditEntry[];
+  }
+
+  // --- Circuit Breaker: eventos de enrutamiento (F5) -----------------------
+
+  recordRoutingEvent(input: LlmRoutingEventInput): LlmRoutingEvent {
+    const id = `rte_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
+    const createdAt = new Date().toISOString();
+    const phase = input.phase ?? "code";
+    const localAttempts = Math.max(0, Math.floor(input.localAttempts || 0));
+    const escalated = input.escalated ? 1 : 0;
+    const reason = input.escalationReason ?? "none";
+    const tokensIn = Math.max(0, Math.floor(input.tokensIn ?? 0));
+    const tokensOut = Math.max(0, Math.floor(input.tokensOut ?? 0));
+    this.db
+      .prepare(
+        `INSERT INTO llm_routing_events
+          (id, project_id, session_id, user_id, task_id, phase, local_attempts,
+           escalated, escalation_reason, model_used, tokens_in, tokens_out, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.projectId ?? null,
+        input.sessionId ?? null,
+        input.userId ?? null,
+        input.taskId ?? null,
+        phase,
+        localAttempts,
+        escalated,
+        reason,
+        input.modelUsed ?? "",
+        tokensIn,
+        tokensOut,
+        createdAt,
+      );
+    return {
+      id,
+      projectId: input.projectId ?? null,
+      sessionId: input.sessionId ?? null,
+      userId: input.userId ?? null,
+      taskId: input.taskId ?? null,
+      phase,
+      localAttempts,
+      escalated: escalated === 1,
+      escalationReason: reason,
+      modelUsed: input.modelUsed ?? "",
+      tokensIn,
+      tokensOut,
+      createdAt,
+    };
+  }
+
+  listRoutingEvents(filter: {
+    projectId?: string | null;
+    sessionId?: string | null;
+    limit?: number;
+  } = {}): LlmRoutingEvent[] {
+    const limit = Math.min(1000, Math.max(1, Math.floor(filter.limit ?? 200)));
+    const where: string[] = [];
+    const params: (string | number)[] = [];
+    if (filter.projectId) {
+      where.push("project_id = ?");
+      params.push(filter.projectId);
+    }
+    if (filter.sessionId) {
+      where.push("session_id = ?");
+      params.push(filter.sessionId);
+    }
+    const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(
+        `SELECT id, project_id AS projectId, session_id AS sessionId,
+                user_id AS userId, task_id AS taskId, phase,
+                local_attempts AS localAttempts, escalated,
+                escalation_reason AS escalationReason, model_used AS modelUsed,
+                tokens_in AS tokensIn, tokens_out AS tokensOut,
+                created_at AS createdAt
+           FROM llm_routing_events ${clause}
+          ORDER BY created_at DESC, rowid DESC
+          LIMIT ?`,
+      )
+      .all(...params, limit) as unknown as Array<Omit<LlmRoutingEvent, "escalated"> & {
+      escalated: number;
+    }>;
+    return rows.map((row) => ({ ...row, escalated: Number(row.escalated) === 1 }));
+  }
+
+  routingStats(filter: { projectId?: string | null; sessionId?: string | null } = {}): LlmRoutingStats {
+    const events = this.listRoutingEvents({ ...filter, limit: 1000 });
+    const byReason: Record<string, number> = {};
+    let escalated = 0;
+    for (const event of events) {
+      if (event.escalated) escalated++;
+      byReason[event.escalationReason] = (byReason[event.escalationReason] ?? 0) + 1;
+    }
+    return {
+      total: events.length,
+      escalated,
+      escalationRate: events.length ? escalated / events.length : 0,
+      byReason,
+    };
   }
 
   close(): void {

@@ -106,6 +106,9 @@ export interface ModelInfo {
   vision?: boolean;
 }
 
+/** Motivo determinístico del Circuit Breaker (F5). */
+export type EscalationReason = "lint_error" | "type_error" | "test_failure" | "none";
+
 export type AgentEvent =
   | { type: "run_start"; runId: string }
   | { type: "text"; delta: string }
@@ -120,7 +123,44 @@ export type AgentEvent =
     }
   | { type: "approval"; approvalId: string; call: ToolCall; title: string }
   | { type: "error"; message: string }
-  | { type: "done"; usage?: Usage };
+  | { type: "done"; usage?: Usage }
+  /** F5: intento del Circuit Breaker (local o escalado a frontier). */
+  | {
+      type: "attempt";
+      attempt: number;
+      maxLocalAttempts: number;
+      modelRef: string;
+      phase: "local" | "escalated";
+    }
+  | { type: "verify_start"; attempt: number; checks: string[] }
+  | {
+      type: "verify_end";
+      attempt: number;
+      ok: boolean;
+      skipped?: boolean;
+      reason?: EscalationReason;
+      output?: string;
+    }
+  | {
+      type: "escalation";
+      reason: EscalationReason;
+      localAttempts: number;
+      fromModel: string;
+      toModel: string;
+      message?: string;
+    }
+  | { type: "skill_saved"; path: string; name: string }
+  /** F5: cola/semáforo de concurrencia del modelo. */
+  | {
+      type: "queue";
+      state: "queued" | "update" | "started" | "left";
+      lane: string;
+      position: number;
+      active: number;
+      limit: number;
+      runId?: string;
+      message?: string;
+    };
 
 export interface ApprovalRequest {
   approvalId: string;

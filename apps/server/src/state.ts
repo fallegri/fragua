@@ -2,11 +2,16 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import {
   ClaimService,
+  FairQueue,
   MergeService,
   SprintService,
   homeDir,
   loadConfig,
+  normalizeConcurrencyConfig,
+  normalizeEscalationConfig,
   normalizeHelperConfig,
+  normalizeParallel,
+  normalizeVerifyConfig,
   saveConfig,
   loadOrCreateSecret,
   SessionStore,
@@ -17,10 +22,14 @@ import {
   createTools,
   OpenAIProvider,
   type AppConfig,
+  type ConcurrencyConfig,
+  type EscalationConfig,
   type HelperConfig,
   type LocalConfig,
+  type QueueSnapshot,
   type Registry,
   type ToolDef,
+  type VerifyConfig,
 } from "@fragua/core";
 import {
   RuntimeManager,
@@ -45,6 +54,9 @@ export type InstallLlamaFn = (
   options: InstallLlamaOptions,
 ) => Promise<string>;
 
+/** Eventos de modelos/runtime hacia `/api/models/events` (incluye cola F5). */
+export type ModelEvent = RuntimeEvent | { type: "queue"; queue: QueueSnapshot };
+
 export interface AppStateOptions {
   /** Para pruebas: construye el supervisor principal con las opciones dadas. */
   createSupervisor?: (opts: SupervisorOptions) => LlamaSupervisor;
@@ -67,12 +79,14 @@ export class AppState {
   sprints: SprintService;
   authSecret: string;
   runtime: RuntimeManager;
+  /** Semáforo/cola justa por carril (`local`, `helper`, `external`) — F5. */
+  modelQueue: FairQueue;
   tools: ToolDef[];
   runs = new Map<string, Run>();
   llamaUpdate: LlamaUpdateInfo;
   llamaInstall: LlamaInstallState = { phase: "idle" };
 
-  private modelListeners = new Set<(event: RuntimeEvent) => void>();
+  private modelListeners = new Set<(event: ModelEvent) => void>();
   private updateChecker: (binaryPath: string | null) => Promise<LlamaUpdateInfo>;
   private updateInFlight: Promise<LlamaUpdateInfo> | null = null;
   private installer: InstallLlamaFn;
@@ -144,12 +158,19 @@ export class AppState {
     const oldest = this.team.listUsers()[0];
     if (oldest) this.sessions.adoptOrphans(oldest.id);
 
+    this.modelQueue = new FairQueue();
+    this.modelQueue.ensureLane("local", normalizeParallel(this.config.local.parallel));
+    this.modelQueue.ensureLane("helper", this.config.concurrency.helper);
+    this.modelQueue.ensureLane("external", this.config.concurrency.external);
+    this.modelQueue.setChangeListener((queue) => this.emitModel({ type: "queue", queue }));
+
     this.runtime = new RuntimeManager({
       home: homeDir(),
       binaryPath: this.config.local.llamaServerPath,
       port: this.config.local.port,
       ngl: this.config.local.ngl,
       context: this.config.local.context,
+      parallel: normalizeParallel(this.config.local.parallel),
       helper: this.helperConfig(),
       ...(opts.createSupervisor ? { createSupervisor: opts.createSupervisor } : {}),
       ...(opts.createHelperSupervisor
@@ -158,7 +179,16 @@ export class AppState {
     });
     this.tools = [
       ...createTools(),
-      createAskHelperTool(() => this.runtime.helperStatus()),
+      createAskHelperTool(() => this.runtime.helperStatus(), {
+        acquireSlot: async (signal) => {
+          const lease = await this.modelQueue.acquire({
+            lane: "helper",
+            signal,
+            meta: { tool: "ask_helper" },
+          });
+          return () => lease.release();
+        },
+      }),
     ];
     this.updateChecker =
       opts.checkLlamaUpdate ?? ((binaryPath) => checkLlamaUpdate({ binaryPath }));
@@ -235,12 +265,12 @@ export class AppState {
     return normalizeHelperConfig(this.config.local.helper);
   }
 
-  onModels(listener: (event: RuntimeEvent) => void): () => void {
+  onModels(listener: (event: ModelEvent) => void): () => void {
     this.modelListeners.add(listener);
     return () => this.modelListeners.delete(listener);
   }
 
-  private emitModel(event: RuntimeEvent): void {
+  private emitModel(event: ModelEvent): void {
     for (const listener of this.modelListeners) listener(event);
   }
 
@@ -439,16 +469,51 @@ export class AppState {
   }
 
   updateConfig(
-    patch: Partial<Omit<AppConfig, "local">> & { local?: Partial<LocalConfig> },
+    patch: Partial<Omit<AppConfig, "local" | "verify" | "escalation" | "concurrency">> & {
+      local?: Partial<LocalConfig>;
+      verify?: Partial<VerifyConfig>;
+      escalation?: Partial<EscalationConfig>;
+      concurrency?: Partial<ConcurrencyConfig>;
+    },
   ): AppConfig {
-    const { local, ...rest } = patch;
+    const { local, verify, escalation, concurrency, ...rest } = patch;
     this.config = { ...this.config, ...rest };
+    if (verify) {
+      this.config.verify = normalizeVerifyConfig({ ...this.config.verify, ...verify });
+    }
+    if (escalation) {
+      this.config.escalation = normalizeEscalationConfig({
+        ...this.config.escalation,
+        ...escalation,
+      });
+    }
+    if (concurrency) {
+      this.config.concurrency = normalizeConcurrencyConfig({
+        ...this.config.concurrency,
+        ...concurrency,
+      });
+      this.modelQueue.setLimit("helper", this.config.concurrency.helper);
+      this.modelQueue.setLimit("external", this.config.concurrency.external);
+    }
     if (local) {
       const mergedLocal: LocalConfig = { ...this.config.local, ...local };
       // `helper` se guarda completo (no parcial): así borrar `modelId` al
       // eliminar el modelo no resucita el valor anterior al fusionar.
       if (local.helper) {
         mergedLocal.helper = normalizeHelperConfig(local.helper);
+      }
+      if (local.parallel !== undefined) {
+        mergedLocal.parallel = normalizeParallel(local.parallel, this.config.local.parallel ?? 1);
+        this.runtime.setParallel(mergedLocal.parallel);
+        this.modelQueue.setLimit("local", mergedLocal.parallel);
+      }
+      if (local.context !== undefined) {
+        const nextContext =
+          typeof local.context === "number" && Number.isFinite(local.context) && local.context > 0
+            ? Math.floor(local.context)
+            : this.config.local.context;
+        mergedLocal.context = nextContext;
+        this.runtime.setContext(nextContext);
       }
       this.config.local = mergedLocal;
     }

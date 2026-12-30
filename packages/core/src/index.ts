@@ -17,6 +17,8 @@ export * from "./team.js";
 export * from "./user-providers.js";
 export * from "./session.js";
 export * from "./agent.js";
+export * from "./queue.js";
+export * from "./circuit-breaker.js";
 export * from "./instructions.js";
 export * from "./prompt.js";
 export * from "./policy.js";

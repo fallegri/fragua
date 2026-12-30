@@ -289,3 +289,76 @@ export function buildReport(profile: HardwareProfile, models: LocalModel[]): Har
 
   return { profile, fits, headline };
 }
+
+export interface ParallelResourceEstimate {
+  parallel: number;
+  context: number;
+  perSlotContext: number;
+  weightsBytes: number;
+  kvPerSlotBytes: number;
+  kvTotalBytes: number;
+  overheadBytes: number;
+  totalBytes: number;
+}
+
+/**
+ * Estimación conservadora de VRAM para `--parallel` (F5): los pesos no se
+ * duplican, pero cada ranura reserva KV/buffers para su contexto.
+ */
+export function estimateParallelResources(input: {
+  modelSizeBytes?: number;
+  context: number;
+  parallel: number;
+  overheadBytes?: number;
+}): ParallelResourceEstimate {
+  const parallel = Math.max(1, Math.floor(input.parallel));
+  const context = Math.max(1, Math.floor(input.context));
+  const size = Math.max(1, input.modelSizeBytes ?? 4 * GiB);
+  const weightsBytes = Math.round(size * 1.05);
+  const kvPerSlotBytes = Math.round(kvPer1kTokens(size) * GiB * (context / 1000));
+  const kvTotalBytes = kvPerSlotBytes * parallel;
+  const overheadBytes = Math.round(input.overheadBytes ?? 0.8 * GiB);
+  return {
+    parallel,
+    context,
+    perSlotContext: context,
+    weightsBytes,
+    kvPerSlotBytes,
+    kvTotalBytes,
+    overheadBytes,
+    totalBytes: weightsBytes + kvTotalBytes + overheadBytes,
+  };
+}
+
+export interface ParallelBudgetCheck {
+  ok: boolean;
+  budgetBytes: number;
+  estimate: ParallelResourceEstimate;
+  message: string;
+}
+
+/** Comprueba la estimación contra el presupuesto de VRAM del perfil. */
+export function validateParallelBudget(
+  profile: Pick<HardwareProfile, "bestGpu" | "vramBudgetBytes">,
+  estimate: ParallelResourceEstimate,
+): ParallelBudgetCheck {
+  const budgetBytes = profile.vramBudgetBytes;
+  if (!profile.bestGpu || budgetBytes <= 0) {
+    return {
+      ok: true,
+      budgetBytes,
+      estimate,
+      message: "sin GPU dedicada detectada: el presupuesto de VRAM no se puede verificar",
+    };
+  }
+  const budget = Math.floor(budgetBytes * 0.95);
+  const ok = estimate.totalBytes <= budget;
+  return {
+    ok,
+    budgetBytes,
+    estimate,
+    message: ok
+      ? `cabe en el presupuesto de VRAM (${(estimate.totalBytes / GiB).toFixed(2)} de ${(budget / GiB).toFixed(2)} GiB)`
+      : `excede el presupuesto de VRAM: ${(estimate.totalBytes / GiB).toFixed(2)} GiB estimados frente a ${(budget / GiB).toFixed(2)} GiB disponibles; baja --parallel o el contexto`,
+  };
+}

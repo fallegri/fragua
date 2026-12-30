@@ -7,6 +7,9 @@ import type {
   BrowseResult,
   ChatAttachment,
   ChatMessage,
+  ConcurrencyConfig,
+  ConfigPatch,
+  EscalationConfig,
   FileClaim,
   HardwareReport,
   HelperConfig,
@@ -22,12 +25,17 @@ import type {
   MergeDiffResult,
   MergeRequest,
   OrchestrationPlanItem,
+  ParallelEstimateResult,
   Project,
   ProjectManifest,
   ProjectMember,
   ProjectRole,
+  QueueSnapshot,
+  RoutingEvent,
+  RoutingStats,
   RuntimeStatus,
   ScopeExpansion,
+  VerifyConfig,
   ServerRole,
   Session,
   SprintCloseResult,
@@ -207,7 +215,30 @@ export const api = {
       helperConfig: HelperConfig;
       llamaUpdate: LlamaUpdateInfo;
       llamaInstall: LlamaInstallState;
+      queue: QueueSnapshot;
+      concurrency: ConcurrencyConfig;
     }>("/api/models"),
+  queue: () => json<{ queue: QueueSnapshot }>("/api/queue"),
+  routingEvents: (params: { sessionId?: string; projectId?: string; limit?: number } = {}) => {
+    const query = new URLSearchParams();
+    if (params.sessionId) query.set("sessionId", params.sessionId);
+    if (params.projectId) query.set("projectId", params.projectId);
+    if (params.limit) query.set("limit", String(params.limit));
+    const qs = query.toString();
+    return json<{ events: RoutingEvent[]; stats: RoutingStats }>(
+      `/api/routing/events${qs ? `?${qs}` : ""}`,
+    );
+  },
+  parallelEstimate: (params: { modelId?: string; parallel?: number; context?: number } = {}) => {
+    const query = new URLSearchParams();
+    if (params.modelId) query.set("modelId", params.modelId);
+    if (params.parallel !== undefined) query.set("parallel", String(params.parallel));
+    if (params.context !== undefined) query.set("context", String(params.context));
+    const qs = query.toString();
+    return json<ParallelEstimateResult>(
+      `/api/models/parallel-estimate${qs ? `?${qs}` : ""}`,
+    );
+  },
   browseModels: (path?: string) =>
     json<BrowseResult>(
       `/api/models/browse${path ? `?path=${encodeURIComponent(path)}` : ""}`,
@@ -410,12 +441,7 @@ export const api = {
     }),
   cancel: (runId: string) =>
     json<{ ok: boolean }>(`/api/runs/${runId}/cancel`, { method: "POST" }),
-  patchConfig: (patch: {
-    workspace?: string;
-    autoApprove?: boolean;
-    defaultModel?: string;
-    systemExtra?: string;
-  }) =>
+  patchConfig: (patch: ConfigPatch) =>
     json<{ config: unknown }>("/api/config", {
       method: "PATCH",
       body: JSON.stringify(patch),

@@ -47,6 +47,8 @@ export interface ManagerOptions {
   port?: number;
   ngl?: number;
   context?: number;
+  /** Ranuras `--parallel` del modelo principal (F5). */
+  parallel?: number;
   /** Defaults del ayudante en RAM; se pueden sobrescribir en cada carga. */
   helper?: { port?: number; context?: number; threads?: number };
   /** Para pruebas: construye el supervisor principal con las opciones dadas. */
@@ -76,6 +78,7 @@ export class RuntimeManager {
       port: opts.port,
       ngl: opts.ngl,
       context: opts.context,
+      parallel: opts.parallel,
       onLog: (line) => this.emit({ type: "log", line }),
       onStatus: (status) => this.emit({ type: "status", status }),
     };
@@ -112,6 +115,16 @@ export class RuntimeManager {
   /** Ruta absoluta del `llama-server` en uso, si existe. */
   resolveBinary(): string | undefined {
     return this.supervisor.resolveBinary();
+  }
+
+  /** Cambia `--parallel` por defecto del principal (se aplica al recargar). */
+  setParallel(parallel: number | undefined): void {
+    this.supervisor.setParallel(parallel);
+  }
+
+  /** Cambia el contexto por defecto del principal (se aplica al recargar). */
+  setContext(context: number | undefined): void {
+    this.supervisor.setContext(context);
   }
 
   helperStatus(): RuntimeStatus {

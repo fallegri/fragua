@@ -16,6 +16,7 @@ import type {
   AuthState,
   ChatAttachment,
   ChatMessage,
+  ConfigPatch,
   GpuUsage,
   HardwareReport,
   HelperConfig,
@@ -30,6 +31,7 @@ import type {
   Project,
   ProjectMember,
   ProjectRole,
+  QueueSnapshot,
   RuntimeEvent,
   RuntimeStatus,
   Session,
@@ -49,6 +51,7 @@ export default function App() {
   const [helperConfig, setHelperConfig] = useState<HelperConfig | null>(null);
   const [llamaUpdate, setLlamaUpdate] = useState<LlamaUpdateInfo | null>(null);
   const [llamaInstall, setLlamaInstall] = useState<LlamaInstallState | null>(null);
+  const [queue, setQueue] = useState<QueueSnapshot | null>(null);
   const [gpuUsage, setGpuUsage] = useState<GpuUsage | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
   const [helperLogs, setHelperLogs] = useState<string[]>([]);
@@ -156,6 +159,7 @@ export default function App() {
     setHelperConfig(res.helperConfig);
     setLlamaUpdate(res.llamaUpdate ?? next.llamaUpdate ?? null);
     setLlamaInstall(res.llamaInstall ?? next.llamaInstall ?? null);
+    setQueue(res.queue ?? next.queue ?? null);
     setInfo(next);
   }, []);
 
@@ -222,6 +226,7 @@ export default function App() {
         setHelperConfig(i.helperConfig);
         setLlamaUpdate(m.llamaUpdate ?? i.llamaUpdate ?? null);
         setLlamaInstall(m.llamaInstall ?? i.llamaInstall ?? null);
+        setQueue(m.queue ?? i.queue ?? null);
         setModel((prev) => prev || i.defaultModel);
         setAllModels(m.models);
         setLocalModels(m.local);
@@ -270,6 +275,8 @@ export default function App() {
         setLlamaUpdate(event.update);
       } else if (event.type === "llama_install") {
         setLlamaInstall(event.install);
+      } else if (event.type === "queue") {
+        setQueue(event.queue);
       } else {
         setLogs((prev) => [...prev.slice(-199), event.line]);
       }
@@ -494,6 +501,101 @@ export default function App() {
             { kind: "error", message: classifyAgentError(event.message) },
           ]);
           break;
+        case "attempt":
+          setItems((prev) => [
+            ...prev,
+            {
+              kind: "attempt",
+              attempt: event.attempt,
+              maxLocalAttempts: event.maxLocalAttempts,
+              modelRef: event.modelRef,
+              phase: event.phase,
+            },
+          ]);
+          break;
+        case "verify_start":
+          setItems((prev) => [
+            ...prev,
+            {
+              kind: "verify",
+              attempt: event.attempt,
+              checks: event.checks,
+              status: "running",
+            },
+          ]);
+          break;
+        case "verify_end":
+          setItems((prev) => {
+            const idx = findLastIndex(
+              prev,
+              (item) => item.kind === "verify" && item.attempt === event.attempt,
+            );
+            if (idx < 0) {
+              return [
+                ...prev,
+                {
+                  kind: "verify",
+                  attempt: event.attempt,
+                  checks: [],
+                  status: "done",
+                  ok: event.ok,
+                  skipped: event.skipped,
+                  reason: event.reason,
+                  output: event.output,
+                },
+              ];
+            }
+            const next = [...prev];
+            const current = next[idx] as Extract<Item, { kind: "verify" }>;
+            next[idx] = {
+              ...current,
+              status: "done",
+              ok: event.ok,
+              skipped: event.skipped,
+              reason: event.reason,
+              output: event.output,
+            };
+            return next;
+          });
+          break;
+        case "escalation":
+          setItems((prev) => [
+            ...prev,
+            {
+              kind: "escalation",
+              reason: event.reason,
+              localAttempts: event.localAttempts,
+              fromModel: event.fromModel,
+              toModel: event.toModel,
+              message: event.message,
+            },
+          ]);
+          break;
+        case "skill_saved":
+          setItems((prev) => [
+            ...prev,
+            { kind: "skill", path: event.path, name: event.name },
+          ]);
+          break;
+        case "queue":
+          setQueue((prev) => applyRunQueue(prev, event));
+          setItems((prev) => {
+            const idx = findLastIndex(prev, (item) => item.kind === "queue");
+            const nextItem: Extract<Item, { kind: "queue" }> = {
+              kind: "queue",
+              state: event.state,
+              lane: event.lane,
+              position: event.position,
+              active: event.active,
+              limit: event.limit,
+              message: event.message,
+            };
+            if (idx < 0) return event.state === "left" ? prev : [...prev, nextItem];
+            const next = [...prev];
+            next[idx] = nextItem;
+            return next;
+          });
+          break;
         case "done":
           break;
       }
@@ -655,6 +757,17 @@ export default function App() {
     await api.patchConfig({ autoApprove: value });
     const next = await api.info();
     setInfo(next);
+  };
+
+  const saveRuntimeConfig = async (patch: ConfigPatch) => {
+    setPanelError(null);
+    try {
+      await api.patchConfig(patch);
+      await refreshModels();
+    } catch (err) {
+      setPanelError((err as Error).message);
+      throw err;
+    }
   };
 
   const importModel = async (filePath: string, mmprojPath?: string) => {
@@ -1245,6 +1358,12 @@ export default function App() {
         llamaUpdate={llamaUpdate}
         llamaInstall={llamaInstall}
         gpuUsage={gpuUsage}
+        queue={queue}
+        localConfig={info?.local ?? null}
+        verifyConfig={info?.verify ?? null}
+        escalationConfig={info?.escalation ?? null}
+        concurrency={info?.concurrency ?? null}
+        onSaveConfig={saveRuntimeConfig}
         binary={info?.binary ?? null}
         logs={logs}
         error={panelError}
@@ -1406,6 +1525,36 @@ function sameSession(a: Session, b: Session): boolean {
     a.projectId === b.projectId &&
     a.worktreePath === b.worktreePath
   );
+}
+
+function findLastIndex<T>(items: T[], predicate: (item: T) => boolean): number {
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (predicate(items[i] as T)) return i;
+  }
+  return -1;
+}
+
+/** Refleja el estado de cola del run en el snapshot global si aún no llegó por SSE. */
+function applyRunQueue(
+  prev: QueueSnapshot | null,
+  event: Extract<AgentEvent, { type: "queue" }>,
+): QueueSnapshot | null {
+  if (!prev) return prev;
+  const lane = prev.lanes[event.lane];
+  if (!lane) return prev;
+  return {
+    ...prev,
+    lanes: {
+      ...prev.lanes,
+      [event.lane]: {
+        ...lane,
+        active: event.active,
+        limit: event.limit,
+        queued: event.state === "queued" ? Math.max(lane.queued, event.position) : lane.queued,
+      },
+    },
+    at: new Date().toISOString(),
+  };
 }
 
 function patchTool(

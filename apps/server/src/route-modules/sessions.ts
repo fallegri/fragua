@@ -6,11 +6,21 @@ import {
   buildSystemPrompt,
   imageMime,
   normalizeSpecialties,
+  readProjectManifest,
   runAgent,
+  runWithCircuitBreaker,
+  type AgentEvent,
   type ChatAttachment,
   type Mode,
+  type ModelInfo,
+  type ModelTarget,
   type Project,
+  type Provider,
+  type QueueLease,
   type Session,
+  type StreamChunk,
+  type StreamRequest,
+  type VerificationCommand,
 } from "@fragua/core";
 import type { App, RouteContext } from "./context.js";
 import { extractPdfText, renderPdfPages } from "../pdf.js";
@@ -39,6 +49,35 @@ export function registerSessionRoutes(app: App, ctx: RouteContext): void {
     resolveModel,
     claimHeartbeatMs,
   } = ctx;
+
+  /** Comandos de verificación determinística del Circuit Breaker (F5). */
+  function verificationCommandsFor(workspace: string): VerificationCommand[] {
+    const cfg = state.config.verify;
+    if (!cfg.enabled) return [];
+    if (cfg.commands.length) {
+      return cfg.commands.map((c) => ({
+        name: c.name,
+        cmd: c.cmd,
+        ...(c.kind ? { kind: c.kind } : {}),
+      }));
+    }
+    if (!cfg.useManifestChecks) return [];
+    const { manifest } = readProjectManifest(workspace);
+    return (manifest.checks ?? []).map((c) => ({
+      name: c.name,
+      cmd: c.cmd,
+      ...(c.kind ? { kind: c.kind } : {}),
+    }));
+  }
+
+  /** Carril del semáforo según el modelo elegido. */
+  function laneForModel(info: ModelInfo, providerId: string): string {
+    if (info.local === true || providerId === "local" || info.provider === "local") {
+      return "local";
+    }
+    if (info.provider === "helper" || providerId === "helper") return "helper";
+    return "external";
+  }
 
   // --- Sesiones (propias + chats compartidos de proyectos) -----------------
 
@@ -450,50 +489,236 @@ export function registerSessionRoutes(app: App, ctx: RouteContext): void {
         "es solo texto, sin archivos, herramientas ni visión, y la decisión de llamarlo es tuya."
       : undefined;
 
+    const system = buildSystemPrompt({
+      workspace,
+      mode,
+      extra: [state.config.systemExtra, helperNote].filter(Boolean).join("\n\n") || undefined,
+    });
+    const lane = laneForModel(resolved.info, resolved.provider.id);
+    const commands = verificationCommandsFor(workspace);
+    const isLocal = lane === "local";
+    const useCircuitBreaker = isLocal && commands.length > 0;
+
+    // Modelo frontier configurado para el Circuit Breaker (F5). Si la ref es
+    // inválida no bloqueamos el chat normal: se audita y solo fallará si hay
+    // que escalar.
+    let frontier: ModelTarget | undefined;
+    let frontierError: string | undefined;
+    const frontierRef = state.config.escalation.model?.trim();
+    if (frontierRef) {
+      try {
+        const f = resolveModel(frontierRef, user?.id);
+        const frontierLane = laneForModel(f.info, f.provider.id);
+        let provider: Provider = f.provider;
+        if (frontierLane !== lane) {
+          // El escalado también respeta el semáforo de su carril (p. ej. external).
+          provider = {
+            id: f.provider.id,
+            stream(modelName: string, req: StreamRequest): AsyncIterable<StreamChunk> {
+              return (async function* () {
+                let lease: QueueLease | undefined;
+                try {
+                  lease = await state.modelQueue.acquire({
+                    lane: frontierLane,
+                    signal: req.signal,
+                    meta: { runId: run.id, sessionId: session.id, model: frontierRef },
+                    onUpdate: (u) =>
+                      run.emit({
+                        type: "queue",
+                        state: u.state,
+                        lane: u.lane,
+                        position: u.position,
+                        active: u.active,
+                        limit: u.limit,
+                        runId: run.id,
+                      }),
+                  });
+                  yield* f.provider.stream(modelName, req);
+                } finally {
+                  if (lease) {
+                    const released = lease;
+                    lease = undefined;
+                    released.release();
+                    const snap = state.modelQueue.status().lanes[frontierLane];
+                    run.emit({
+                      type: "queue",
+                      state: "left",
+                      lane: frontierLane,
+                      position: 0,
+                      active: snap?.active ?? 0,
+                      limit: snap?.limit ?? 1,
+                      runId: run.id,
+                    });
+                  }
+                }
+              })();
+            },
+          };
+        }
+        frontier = {
+          provider,
+          model: f.model,
+          ref: frontierRef,
+          label: f.info.label,
+        };
+      } catch (err) {
+        frontierError = (err as Error).message;
+      }
+    }
+
     void (async () => {
       const heartbeat = session.projectId
         ? setInterval(() => {
             state.team.renewClaimsForSession(session.id, state.claims.ttlMs);
           }, claimHeartbeatMs)
         : undefined;
-      try {
-        await runAgent({
-          provider: resolved.provider,
-          model: resolved.model,
-          system: buildSystemPrompt({
-            workspace,
-            mode,
-            extra: [state.config.systemExtra, helperNote].filter(Boolean).join("\n\n") || undefined,
-          }),
-          messages,
-          tools,
-          vision,
-          ctx: {
-            workspace,
-            mode,
-            autoApprove,
-            signal: run.ac.signal,
-            onEvent: (event) => run.emit(event),
-            approve: (req) => run.waitApproval(req.approvalId),
-            isOwnerOrAdmin: privileged,
-            audit: (action, detail) =>
-              state.team.audit({
-                projectId: session.projectId ?? null,
-                userId: user?.id ?? session.ownerId,
-                sessionId: session.id,
-                action,
-                detail,
-              }),
-            ...(scope ? { scope } : {}),
-            ...(session.projectId ? { projectId: session.projectId } : {}),
-            sessionId: session.id,
-            ...(actorId ? { actorId } : {}),
-            ...(claimsGate ? { claims: claimsGate } : {}),
-          },
+      let lease: QueueLease | undefined;
+      let queueTouched = false;
+      const emitQueue = (
+        laneName: string,
+        stateName: "queued" | "update" | "started" | "left",
+        position: number,
+        active: number,
+        limit: number,
+        message?: string,
+      ) => {
+        queueTouched = true;
+        run.emit({
+          type: "queue",
+          state: stateName,
+          lane: laneName,
+          position,
+          active,
+          limit,
+          runId: run.id,
+          ...(message ? { message } : {}),
         });
+      };
+      try {
+        lease = await state.modelQueue.acquire({
+          lane,
+          signal: run.ac.signal,
+          meta: {
+            runId: run.id,
+            sessionId: session.id,
+            model,
+            label: resolved.info.label,
+          },
+          onUpdate: (u) =>
+            emitQueue(
+              u.lane,
+              u.state,
+              u.position,
+              u.active,
+              u.limit,
+              u.state === "queued"
+                ? `En cola (${u.lane}): posición ${u.position}`
+                : u.state === "started"
+                  ? `Turno concedido (${u.lane})`
+                  : undefined,
+            ),
+        });
+        const agentCtx = {
+          workspace,
+          mode,
+          autoApprove,
+          signal: run.ac.signal,
+          onEvent: (event: AgentEvent) => run.emit(event),
+          approve: (req: { approvalId: string }) => run.waitApproval(req.approvalId),
+          isOwnerOrAdmin: privileged,
+          audit: (action: string, detail: Record<string, unknown>) =>
+            state.team.audit({
+              projectId: session.projectId ?? null,
+              userId: user?.id ?? session.ownerId,
+              sessionId: session.id,
+              action,
+              detail,
+            }),
+          ...(scope ? { scope } : {}),
+          ...(session.projectId ? { projectId: session.projectId } : {}),
+          sessionId: session.id,
+          ...(actorId ? { actorId } : {}),
+          ...(claimsGate ? { claims: claimsGate } : {}),
+        };
+
+        if (useCircuitBreaker) {
+          if (frontierError) {
+            agentCtx.audit("circuit.frontier_config_error", {
+              model: frontierRef,
+              error: frontierError,
+            });
+          }
+          await runWithCircuitBreaker({
+            local: {
+              provider: resolved.provider,
+              model: resolved.model,
+              ref: model,
+              label: resolved.info.label,
+            },
+            ...(frontier ? { frontier } : {}),
+            ...(frontierError ? { frontierError } : {}),
+            system,
+            ...(text ? { microSpec: text } : {}),
+            messages,
+            tools,
+            ctx: agentCtx,
+            commands,
+            timeoutMs: state.config.verify.timeoutMs,
+            phase: "code",
+            recordRouting: (ev) => {
+              try {
+                state.team.recordRoutingEvent({
+                  projectId: session.projectId ?? null,
+                  sessionId: session.id,
+                  userId: user?.id ?? session.ownerId ?? null,
+                  taskId: session.projectId ? session.id : null,
+                  phase: ev.phase,
+                  localAttempts: ev.localAttempts,
+                  escalated: ev.escalated,
+                  escalationReason: ev.escalationReason,
+                  modelUsed: ev.modelUsed,
+                  tokensIn: ev.tokensIn,
+                  tokensOut: ev.tokensOut,
+                });
+              } catch (err) {
+                agentCtx.audit("circuit.routing_record_error", {
+                  error: (err as Error).message,
+                });
+              }
+            },
+          });
+        } else {
+          await runAgent({
+            provider: resolved.provider,
+            model: resolved.model,
+            system,
+            messages,
+            tools,
+            vision,
+            ctx: agentCtx,
+          });
+        }
       } catch (err) {
-        run.emit({ type: "error", message: (err as Error).message });
+        if (!run.ac.signal.aborted) {
+          run.emit({ type: "error", message: (err as Error).message });
+        }
       } finally {
+        if (lease) {
+          const released = lease;
+          lease = undefined;
+          released.release();
+          const snap = state.modelQueue.status().lanes[released.lane];
+          emitQueue(
+            released.lane,
+            "left",
+            0,
+            snap?.active ?? 0,
+            snap?.limit ?? 1,
+          );
+        } else if (queueTouched) {
+          const snap = state.modelQueue.status().lanes[lane];
+          emitQueue(lane, "left", 0, snap?.active ?? 0, snap?.limit ?? 1);
+        }
         if (heartbeat) clearInterval(heartbeat);
         if (run.ac.signal.aborted) releaseSessionClaims(session, "run_cancel");
         for (const message of run.messages.slice(base)) {

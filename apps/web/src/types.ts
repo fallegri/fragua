@@ -43,6 +43,8 @@ export type ChatMessage =
       results: { id: string; name: string; content: string; isError?: boolean }[];
     };
 
+export type EscalationReason = "lint_error" | "type_error" | "test_failure" | "none";
+
 export type AgentEvent =
   | { type: "run_start"; runId: string }
   | { type: "text"; delta: string }
@@ -57,7 +59,42 @@ export type AgentEvent =
     }
   | { type: "approval"; approvalId: string; call: ToolCall; title: string }
   | { type: "error"; message: string }
-  | { type: "done" };
+  | { type: "done"; usage?: { inputTokens?: number; outputTokens?: number } }
+  | {
+      type: "attempt";
+      attempt: number;
+      maxLocalAttempts: number;
+      modelRef: string;
+      phase: "local" | "escalated";
+    }
+  | { type: "verify_start"; attempt: number; checks: string[] }
+  | {
+      type: "verify_end";
+      attempt: number;
+      ok: boolean;
+      skipped?: boolean;
+      reason?: EscalationReason;
+      output?: string;
+    }
+  | {
+      type: "escalation";
+      reason: EscalationReason;
+      localAttempts: number;
+      fromModel: string;
+      toModel: string;
+      message?: string;
+    }
+  | { type: "skill_saved"; path: string; name: string }
+  | {
+      type: "queue";
+      state: "queued" | "update" | "started" | "left";
+      lane: string;
+      position: number;
+      active: number;
+      limit: number;
+      runId?: string;
+      message?: string;
+    };
 
 export interface ModelInfo {
   ref: string;
@@ -101,6 +138,7 @@ export interface RuntimeStatus {
   startedAt?: string;
   context?: number;
   ngl?: number;
+  parallel?: number;
   threads?: number;
   error?: string;
   log: string[];
@@ -112,6 +150,119 @@ export interface HelperConfig {
   threads: number;
   port: number;
   autostart: boolean;
+}
+
+export interface LocalConfig {
+  llamaServerPath?: string;
+  port?: number;
+  ngl?: number;
+  context?: number;
+  parallel?: number;
+  helper?: HelperConfig;
+}
+
+export interface VerifyCommandConfig {
+  name: string;
+  cmd: string;
+  kind?: "lint" | "type" | "test";
+}
+
+export interface VerifyConfig {
+  enabled: boolean;
+  commands: VerifyCommandConfig[];
+  useManifestChecks: boolean;
+  timeoutMs: number;
+}
+
+export interface EscalationConfig {
+  model?: string | null;
+}
+
+export interface ConcurrencyConfig {
+  external: number;
+  helper: number;
+}
+
+/** Parche parcial de configuración F5 (PATCH /api/config). */
+export interface ConfigPatch {
+  workspace?: string;
+  autoApprove?: boolean;
+  defaultModel?: string;
+  systemExtra?: string;
+  local?: Partial<LocalConfig>;
+  verify?: Partial<VerifyConfig>;
+  escalation?: Partial<EscalationConfig>;
+  concurrency?: Partial<ConcurrencyConfig>;
+}
+
+export interface QueueEntryInfo {
+  id: string;
+  lane: string;
+  meta: Record<string, unknown>;
+  enqueuedAt: string;
+  waitMs: number;
+}
+
+export interface QueueLaneSnapshot {
+  limit: number;
+  active: number;
+  queued: number;
+  activeEntries: QueueEntryInfo[];
+  entries: QueueEntryInfo[];
+}
+
+export interface QueueSnapshot {
+  lanes: Record<string, QueueLaneSnapshot>;
+  totalActive: number;
+  totalQueued: number;
+  at: string;
+}
+
+export interface ParallelResourceEstimate {
+  parallel: number;
+  context: number;
+  perSlotContext: number;
+  weightsBytes: number;
+  kvPerSlotBytes: number;
+  kvTotalBytes: number;
+  overheadBytes: number;
+  totalBytes: number;
+}
+
+export interface ParallelBudgetCheck {
+  ok: boolean;
+  budgetBytes: number;
+  estimate: ParallelResourceEstimate;
+  message: string;
+}
+
+export interface ParallelEstimateResult {
+  estimate: ParallelResourceEstimate;
+  check: ParallelBudgetCheck | null;
+  warning?: string;
+}
+
+export interface RoutingEvent {
+  id: string;
+  projectId: string | null;
+  sessionId: string | null;
+  userId: string | null;
+  taskId: string | null;
+  phase: "design" | "code" | "ocr" | "speech";
+  localAttempts: number;
+  escalated: boolean;
+  escalationReason: EscalationReason;
+  modelUsed: string;
+  tokensIn: number;
+  tokensOut: number;
+  createdAt: string;
+}
+
+export interface RoutingStats {
+  total: number;
+  escalated: number;
+  escalationRate: number;
+  byReason: Record<string, number>;
 }
 
 export type HelperConfigPatch = Partial<{
@@ -202,7 +353,8 @@ export type RuntimeEvent =
   | { type: "helper_status"; status: RuntimeStatus }
   | { type: "helper_log"; line: string }
   | { type: "llama_update"; update: LlamaUpdateInfo }
-  | { type: "llama_install"; install: LlamaInstallState };
+  | { type: "llama_install"; install: LlamaInstallState }
+  | { type: "queue"; queue: QueueSnapshot };
 
 export interface Info {
   name: string;
@@ -216,6 +368,11 @@ export interface Info {
   llamaUpdate: LlamaUpdateInfo;
   llamaInstall: LlamaInstallState;
   binary: string | null;
+  local?: LocalConfig;
+  verify?: VerifyConfig;
+  escalation?: EscalationConfig;
+  concurrency?: ConcurrencyConfig;
+  queue?: QueueSnapshot;
 }
 
 export interface GpuInfo {
@@ -276,7 +433,42 @@ export type Item =
       data?: Record<string, unknown>;
       status: "running" | "done";
     }
-  | { kind: "error"; message: string };
+  | { kind: "error"; message: string }
+  | {
+      kind: "attempt";
+      attempt: number;
+      maxLocalAttempts: number;
+      modelRef: string;
+      phase: "local" | "escalated";
+    }
+  | {
+      kind: "verify";
+      attempt: number;
+      checks: string[];
+      status: "running" | "done";
+      ok?: boolean;
+      skipped?: boolean;
+      reason?: EscalationReason;
+      output?: string;
+    }
+  | {
+      kind: "escalation";
+      reason: EscalationReason;
+      localAttempts: number;
+      fromModel: string;
+      toModel: string;
+      message?: string;
+    }
+  | { kind: "skill"; path: string; name: string }
+  | {
+      kind: "queue";
+      state: "queued" | "update" | "started" | "left";
+      lane: string;
+      position: number;
+      active: number;
+      limit: number;
+      message?: string;
+    };
 
 // --- Equipo (F1) -----------------------------------------------------------
 
@@ -435,7 +627,7 @@ export interface ProjectManifest {
   domains: Record<string, ManifestDomain>;
   deny: string[];
   sensitive: string[];
-  checks?: { name: string; cmd: string }[];
+  checks?: { name: string; cmd: string; kind?: "lint" | "type" | "test" }[];
 }
 
 export interface ScopeExpansion {

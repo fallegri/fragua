@@ -13,6 +13,8 @@ export interface SupervisorOptions {
   port?: number;
   ngl?: number;
   context?: number;
+  /** Ranuras `--parallel` por defecto (F5). */
+  parallel?: number;
   onLog?: (line: string) => void;
   /** Avisa de cada cambio de estado (loading, ready, error, idle). */
   onStatus?: (status: RuntimeStatus) => void;
@@ -32,6 +34,8 @@ export interface LlamaArgsOptions {
   port: number;
   context: number;
   ngl: number;
+  /** Ranuras concurrentes (`--parallel`); si se omite no se pasa el flag. */
+  parallel?: number;
   /** Hilos de CPU (`--threads`); si se omite, decide llama.cpp. */
   threads?: number;
   /** Interfaz de escucha (`--host`); por defecto solo loopback. */
@@ -43,6 +47,7 @@ export interface LlamaLoadOptions {
   /** Capas en GPU (`-ngl`); el ayudante usa 0. */
   ngl?: number;
   context?: number;
+  parallel?: number;
   threads?: number;
   /** `false` ignora el mmproj aunque el modelo lo tenga (ayudante sin visión). */
   includeMmproj?: boolean;
@@ -65,6 +70,13 @@ export function buildLlamaArgs(opts: LlamaArgsOptions): string[] {
   ];
   if (opts.mmproj) args.push("--mmproj", opts.mmproj);
   args.push("-ngl", String(opts.ngl));
+  if (
+    opts.parallel !== undefined &&
+    Number.isFinite(opts.parallel) &&
+    opts.parallel >= 1
+  ) {
+    args.push("--parallel", String(Math.floor(opts.parallel)));
+  }
   if (opts.threads !== undefined && Number.isFinite(opts.threads) && opts.threads > 0) {
     args.push("--threads", String(opts.threads));
   }
@@ -75,9 +87,29 @@ export class LlamaSupervisor {
   status: RuntimeStatus = { state: "idle", log: [] };
   private child?: ChildProcess;
   private binaryPath?: string;
+  private defaultParallel?: number;
+  private defaultContext?: number;
 
   constructor(private readonly opts: SupervisorOptions) {
     this.binaryPath = opts.binaryPath;
+    this.defaultParallel = opts.parallel;
+    this.defaultContext = opts.context;
+  }
+
+  /** Cambia `--parallel` por defecto (se aplica en la próxima carga). */
+  setParallel(parallel: number | undefined): void {
+    this.defaultParallel =
+      typeof parallel === "number" && Number.isFinite(parallel) && parallel >= 1
+        ? Math.floor(parallel)
+        : undefined;
+  }
+
+  /** Cambia el contexto por defecto (se aplica en la próxima carga). */
+  setContext(context: number | undefined): void {
+    this.defaultContext =
+      typeof context === "number" && Number.isFinite(context) && context > 0
+        ? Math.floor(context)
+        : undefined;
   }
 
   get running(): boolean {
@@ -122,8 +154,11 @@ export class LlamaSupervisor {
       );
     }
 
-    const context = loadOpts.context || model.context || this.opts.context || 8192;
+    const context = loadOpts.context || model.context || this.defaultContext || 8192;
     const ngl = loadOpts.ngl ?? this.opts.ngl ?? 99;
+    const rawParallel = loadOpts.parallel ?? this.defaultParallel ?? 1;
+    const parallel =
+      Number.isFinite(rawParallel) && rawParallel >= 1 ? Math.floor(rawParallel) : 1;
     const threads =
       loadOpts.threads !== undefined && Number.isFinite(loadOpts.threads) && loadOpts.threads > 0
         ? loadOpts.threads
@@ -142,6 +177,7 @@ export class LlamaSupervisor {
       port,
       context,
       ngl,
+      parallel,
       threads,
       host,
     });
@@ -158,6 +194,7 @@ export class LlamaSupervisor {
       startedAt: new Date().toISOString(),
       context,
       ngl,
+      parallel,
       ...(threads !== undefined ? { threads } : {}),
       log: [],
     };
@@ -204,6 +241,7 @@ export class LlamaSupervisor {
       localURL,
       context,
       ngl,
+      parallel,
       log: this.status.log,
     };
     this.emitStatus();

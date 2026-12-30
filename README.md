@@ -227,6 +227,7 @@ npm run smoke:models  # actualización de llama.cpp (progreso/SSE/reinicio), bus
 npm run smoke:agent   # loop del agente, plan/build, AGENTS.md y aprobaciones (LLM simulado)
 npm run smoke:security # auth/roles, CORS, rate-limit, scrub de credenciales, WAL y errores UI
 npm run smoke:api     # API + SSE + persistencia + AGENTS.md + Mi IA + PDF/visión de punta a punta
+npm run smoke:f5      # Circuit Breaker (2 intentos + frontier + SKILL.md), auditoría, --parallel y cola justa
 npm run check        # todo lo anterior
 npm run build:web    # UI estática; el server la sirve en :7317
 ```
@@ -252,6 +253,7 @@ npm run build:web    # UI estática; el server la sirve en :7317
 | F3.9 · Chat compartido por proyecto (miembros ven y escriben en la misma sesión) | ✅ |
 | F3.10 · Endpoint de modelos locales publicado con la IP de LAN detectada | ✅ |
 | F4 · Fundaciones y seguridad (scrub de credenciales, WAL, `AGENTS.md`, rutas modulares, errores UI) | ✅ |
+| F5 · Circuit Breaker (2 intentos locales + frontier + `SKILL.md`), auditoría y cola justa (`--parallel`) | ✅ |
 
 ## Notas
 
@@ -270,6 +272,16 @@ npm run build:web    # UI estática; el server la sirve en :7317
   `busy_timeout = 5000` para lecturas y escrituras concurrentes.
 - La UI distingue servidor apagado/fuera de LAN, sesión caducada, permisos,
   límites y errores del servidor en lugar de mostrar `Failed to fetch`.
+- **Circuit Breaker (F5)**: con un modelo local y comandos de verificación
+  (`verify` o `checks` de `fragua.project.json`), el agente tiene hasta 2
+  intentos locales con lint/tipos/tests determinísticos; si ambos fallan,
+  escala una sola vez al modelo frontier (`escalation.model`) con
+  micro-especificación, diff, stacktrace y versiones. El resultado queda en
+  `llm_routing_events` y, si el frontier resuelve, la solución se guarda como
+  `SKILL.md` en `<FRAGUA_HOME>/skills/`. El servidor encola peticiones por
+  carril (`local`, `helper`, `external`) con límites visibles; `local.parallel`
+  (`--parallel` de llama-server) no duplica los pesos, pero cada ranura añade
+  KV/buffers y se valida contra el presupuesto de VRAM al cargar.
 
 ## Licencia
 

@@ -387,6 +387,86 @@ pre {
   font-size: 13px;
 }
 
+/* ---------- Circuit Breaker / cola (F5) ---------- */
+.circuit-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  padding: 7px 10px;
+  font-size: 12.5px;
+}
+
+.circuit-row.column {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.circuit-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.circuit-details summary {
+  cursor: pointer;
+}
+
+.circuit-details .log {
+  margin-top: 6px;
+}
+
+/* ---------- Modelos: Circuit Breaker / cola (F5) ---------- */
+.runtime-card.f5-card {
+  border-color: #2c3a4a;
+  background: #0f1720;
+}
+
+.f5-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.f5-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.f5-textarea {
+  width: 100%;
+  min-height: 70px;
+  resize: vertical;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.f5-queue,
+.f5-routing {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+
+.queue-lane {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 5px 8px;
+  background: #0b1018;
+}
+
 .caret {
   display: inline-block;
   width: 7px;

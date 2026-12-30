@@ -1,14 +1,25 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { api } from "../api.js";
 import { ModelBrowser } from "./ModelBrowser.js";
 import type {
+  ConcurrencyConfig,
+  ConfigPatch,
+  EscalationConfig,
   GpuUsage,
   HardwareReport,
   HelperConfig,
   HelperConfigPatch,
   LlamaInstallState,
   LlamaUpdateInfo,
+  LocalConfig,
   LocalModel,
+  ParallelEstimateResult,
+  QueueSnapshot,
+  RoutingEvent,
+  RoutingStats,
   RuntimeStatus,
+  VerifyCommandConfig,
+  VerifyConfig,
 } from "../types.js";
 
 type Backend = "auto" | "cuda" | "vulkan" | "cpu";
@@ -30,6 +41,52 @@ function formatBytesShort(bytes?: number): string {
   if (!bytes || bytes <= 0) return "0 MB";
   if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
   return `${(bytes / 1e6).toFixed(0)} MB`;
+}
+
+const VERIFY_KINDS = ["lint", "type", "test"] as const;
+
+function formatVerifyCommands(commands: VerifyConfig["commands"] | undefined): string {
+  return (commands ?? [])
+    .map((c) => `${c.name} | ${c.cmd}${c.kind ? ` | ${c.kind}` : ""}`)
+    .join("\n");
+}
+
+function parseVerifyCommands(text: string): VerifyCommandConfig[] {
+  const out: VerifyCommandConfig[] = [];
+  for (const [index, raw] of text.split(/\r?\n/).entries()) {
+    const line = raw.trim();
+    if (!line) continue;
+    const parts = line.split("|").map((p) => p.trim());
+    const name = parts[0] ?? "";
+    let rest = parts.slice(1);
+    let kind: VerifyCommandConfig["kind"];
+    const last = rest[rest.length - 1];
+    if (rest.length > 1 && last && (VERIFY_KINDS as readonly string[]).includes(last)) {
+      kind = last as VerifyCommandConfig["kind"];
+      rest = rest.slice(0, -1);
+    }
+    const cmd = rest.join(" | ").trim();
+    if (!name || !cmd) {
+      throw new Error(
+        `verify.commands línea ${index + 1}: usa «nombre | comando» (kind opcional: lint, type o test)`,
+      );
+    }
+    out.push({ name, cmd, ...(kind ? { kind } : {}) });
+  }
+  return out;
+}
+
+function reasonText(reason: string): string {
+  switch (reason) {
+    case "lint_error":
+      return "lint";
+    case "type_error":
+      return "tipos";
+    case "test_failure":
+      return "test";
+    default:
+      return reason;
+  }
 }
 
 function formatElapsed(startedAt?: string, now = Date.now()): string {
@@ -56,6 +113,12 @@ export function ModelsPanel({
   llamaUpdate,
   llamaInstall,
   gpuUsage,
+  queue,
+  localConfig,
+  verifyConfig,
+  escalationConfig,
+  concurrency,
+  onSaveConfig,
   binary,
   logs,
   error,
@@ -88,6 +151,12 @@ export function ModelsPanel({
   llamaUpdate: LlamaUpdateInfo | null;
   llamaInstall: LlamaInstallState | null;
   gpuUsage: GpuUsage | null;
+  queue: QueueSnapshot | null;
+  localConfig: LocalConfig | null;
+  verifyConfig: VerifyConfig | null;
+  escalationConfig: EscalationConfig | null;
+  concurrency: ConcurrencyConfig | null;
+  onSaveConfig: (patch: ConfigPatch) => Promise<void>;
   binary: string | null;
   logs: string[];
   error: string | null;
@@ -123,6 +192,119 @@ export function ModelsPanel({
   const [helperThreads, setHelperThreads] = useState("");
   const [helperAutostart, setHelperAutostart] = useState(false);
   const [browseTarget, setBrowseTarget] = useState<"model" | "mmproj" | null>(null);
+  // F5: Circuit Breaker, concurrencia y cola.
+  const [parallel, setParallel] = useState("1");
+  const [mainContext, setMainContext] = useState("8192");
+  const [externalLimit, setExternalLimit] = useState("4");
+  const [helperLimit, setHelperLimit] = useState("1");
+  const [verifyEnabled, setVerifyEnabled] = useState(true);
+  const [verifyManifest, setVerifyManifest] = useState(true);
+  const [verifyTimeout, setVerifyTimeout] = useState("120000");
+  const [verifyCommands, setVerifyCommands] = useState("");
+  const [escalationModel, setEscalationModel] = useState("");
+  const [f5Busy, setF5Busy] = useState(false);
+  const [f5Notice, setF5Notice] = useState<string | null>(null);
+  const [estimate, setEstimate] = useState<ParallelEstimateResult | null>(null);
+  const [routing, setRouting] = useState<{
+    events: RoutingEvent[];
+    stats: RoutingStats;
+  } | null>(null);
+
+  const loadRouting = useCallback(async () => {
+    try {
+      setRouting(await api.routingEvents({ limit: 10 }));
+    } catch {
+      // El panel de auditoría es opcional; no bloquea el resto.
+      setRouting(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    setParallel(String(localConfig?.parallel ?? 1));
+    setMainContext(String(localConfig?.context ?? 8192));
+  }, [localConfig?.parallel, localConfig?.context]);
+
+  useEffect(() => {
+    setExternalLimit(String(concurrency?.external ?? 4));
+    setHelperLimit(String(concurrency?.helper ?? 1));
+  }, [concurrency?.external, concurrency?.helper]);
+
+  useEffect(() => {
+    if (!verifyConfig) return;
+    setVerifyEnabled(verifyConfig.enabled);
+    setVerifyManifest(verifyConfig.useManifestChecks);
+    setVerifyTimeout(String(verifyConfig.timeoutMs));
+    setVerifyCommands(formatVerifyCommands(verifyConfig.commands));
+  }, [
+    verifyConfig?.enabled,
+    verifyConfig?.useManifestChecks,
+    verifyConfig?.timeoutMs,
+    verifyConfig?.commands,
+  ]);
+
+  useEffect(() => {
+    setEscalationModel(escalationConfig?.model ?? "");
+  }, [escalationConfig?.model]);
+
+  useEffect(() => {
+    if (!open || !canManage) return;
+    void loadRouting();
+  }, [open, canManage, loadRouting]);
+
+  const saveF5Config = async () => {
+    setF5Notice(null);
+    let commands: VerifyCommandConfig[];
+    try {
+      commands = parseVerifyCommands(verifyCommands);
+    } catch (err) {
+      setF5Notice((err as Error).message);
+      return;
+    }
+    setF5Busy(true);
+    try {
+      await onSaveConfig({
+        local: {
+          parallel: Number(parallel),
+          context: Number(mainContext),
+        },
+        concurrency: {
+          external: Number(externalLimit),
+          helper: Number(helperLimit),
+        },
+        verify: {
+          enabled: verifyEnabled,
+          useManifestChecks: verifyManifest,
+          timeoutMs: Number(verifyTimeout),
+          commands,
+        },
+        escalation: {
+          model: escalationModel.trim() || null,
+        },
+      });
+      setF5Notice("Configuración F5 guardada. Se aplica en la próxima carga de modelo.");
+      await loadRouting();
+    } catch (err) {
+      setF5Notice((err as Error).message);
+    } finally {
+      setF5Busy(false);
+    }
+  };
+
+  const estimateParallel = async () => {
+    setF5Notice(null);
+    try {
+      const result = await api.parallelEstimate({
+        ...(runtime?.modelId && models.some((m) => m.id === runtime.modelId)
+          ? { modelId: runtime.modelId }
+          : {}),
+        parallel: Number(parallel),
+        context: Number(mainContext),
+      });
+      setEstimate(result);
+    } catch (err) {
+      setF5Notice((err as Error).message);
+    }
+  };
 
   useEffect(() => {
     if (!helperConfig) return;
@@ -266,6 +448,7 @@ export function ModelsPanel({
     autostart: helperAutostart,
   });
   const helperLogLines = (helperLogs.length ? helperLogs : (helper?.log ?? [])).slice(-40);
+  const queueLanes = queue ? Object.entries(queue.lanes) : [];
 
   return (
     <div className="overlay" onClick={onClose}>
@@ -630,6 +813,219 @@ export function ModelsPanel({
           </div>
           {showHelperLogs && (
             <pre className="log">{helperLogLines.join("\n") || "(sin logs)"}</pre>
+          )}
+        </div>
+
+        <div className="runtime-card f5-card">
+          <div className="row">
+            <strong>Circuit Breaker y concurrencia (F5)</strong>
+            <span className="pill small">2 intentos + frontier</span>
+          </div>
+          <p className="muted small">
+            El modelo local tiene hasta 2 intentos con verificación determinística
+            (lint/tipos/tests). Si los 2 fallan, se escala una sola vez al modelo
+            frontier con micro-especificación, diff, stacktrace y versiones. Al aprobar
+            la verificación se guarda la solución como <code>SKILL.md</code> local.
+            <code> --parallel</code> no duplica los pesos, pero cada ranura añade
+            KV/buffers: ajústalo junto con el contexto y el presupuesto de VRAM.
+          </p>
+
+          <div className="helper-form">
+            <div className="f5-grid">
+              <label className="muted small">
+                Ranuras --parallel
+                <input
+                  className="input"
+                  type="number"
+                  min={1}
+                  max={32}
+                  value={parallel}
+                  disabled={!canManage}
+                  onChange={(e) => setParallel(e.target.value)}
+                />
+              </label>
+              <label className="muted small">
+                Contexto por ranura (tokens)
+                <input
+                  className="input"
+                  type="number"
+                  min={512}
+                  max={131072}
+                  step={512}
+                  value={mainContext}
+                  disabled={!canManage}
+                  onChange={(e) => setMainContext(e.target.value)}
+                />
+              </label>
+              <label className="muted small">
+                Concurrencia externa
+                <input
+                  className="input"
+                  type="number"
+                  min={1}
+                  max={64}
+                  value={externalLimit}
+                  disabled={!canManage}
+                  onChange={(e) => setExternalLimit(e.target.value)}
+                />
+              </label>
+              <label className="muted small">
+                Concurrencia ayudante (RAM)
+                <input
+                  className="input"
+                  type="number"
+                  min={1}
+                  max={16}
+                  value={helperLimit}
+                  disabled={!canManage}
+                  onChange={(e) => setHelperLimit(e.target.value)}
+                />
+              </label>
+              <label className="muted small">
+                Timeout verificación (ms)
+                <input
+                  className="input"
+                  type="number"
+                  min={1000}
+                  max={3600000}
+                  step={1000}
+                  value={verifyTimeout}
+                  disabled={!canManage}
+                  onChange={(e) => setVerifyTimeout(e.target.value)}
+                />
+              </label>
+              <label className="muted small">
+                Modelo frontier (ref)
+                <input
+                  className="input"
+                  placeholder="openrouter/qwen/qwen3-coder"
+                  value={escalationModel}
+                  disabled={!canManage}
+                  onChange={(e) => setEscalationModel(e.target.value)}
+                />
+              </label>
+            </div>
+
+            <div className="row gap wrap">
+              <label className="check-row small">
+                <input
+                  type="checkbox"
+                  checked={verifyEnabled}
+                  disabled={!canManage}
+                  onChange={(e) => setVerifyEnabled(e.target.checked)}
+                />
+                <span>Verificación determinística activa</span>
+              </label>
+              <label className="check-row small">
+                <input
+                  type="checkbox"
+                  checked={verifyManifest}
+                  disabled={!canManage}
+                  onChange={(e) => setVerifyManifest(e.target.checked)}
+                />
+                <span>Usar checks de fragua.project.json si no hay comandos</span>
+              </label>
+            </div>
+
+            <label className="muted small">
+              Comandos de verificación (uno por línea: nombre | comando | kind opcional)
+              <textarea
+                className="input f5-textarea"
+                rows={3}
+                placeholder={"typecheck | npm run typecheck | type\nlint | npm run lint | lint\ntest | npm test | test"}
+                value={verifyCommands}
+                disabled={!canManage}
+                onChange={(e) => setVerifyCommands(e.target.value)}
+              />
+            </label>
+          </div>
+
+          <div className="row gap wrap">
+            {canManage && (
+              <>
+                <button className="btn small primary" disabled={f5Busy} onClick={() => void saveF5Config()}>
+                  {f5Busy ? "Guardando…" : "Guardar F5"}
+                </button>
+                <button className="btn small" onClick={() => void estimateParallel()}>
+                  Estimar VRAM
+                </button>
+              </>
+            )}
+          </div>
+          {f5Notice && <div className="muted small">{f5Notice}</div>}
+          {estimate && (
+            <div className={`install-box ${estimate.check ? (estimate.check.ok ? "done" : "error") : ""}`}>
+              <div className="small">
+                {estimate.check
+                  ? estimate.check.message
+                  : estimate.warning ?? "Estimación calculada sin perfil de hardware."}
+              </div>
+              <div className="muted small">
+                {estimate.estimate.parallel} ranura(s) × {estimate.estimate.context} tokens ·
+                pesos {formatBytesShort(estimate.estimate.weightsBytes)} · KV{" "}
+                {formatBytesShort(estimate.estimate.kvTotalBytes)} · total{" "}
+                {formatBytesShort(estimate.estimate.totalBytes)}
+              </div>
+            </div>
+          )}
+
+          <div className="f5-queue">
+            <div className="row">
+              <strong className="small">Cola del servidor</strong>
+              <span className="muted small">
+                {queue
+                  ? `${queue.totalActive} activa(s) · ${queue.totalQueued} en espera`
+                  : "sin datos"}
+              </span>
+            </div>
+            {queueLanes.length === 0 && (
+              <div className="muted small">No hay carriles registrados.</div>
+            )}
+            {queueLanes.map(([laneName, lane]) => (
+              <div key={laneName} className="queue-lane small">
+                <span className="pill small">{laneName}</span>
+                <span>
+                  {lane.active}/{lane.limit} activos · {lane.queued} en cola
+                </span>
+                {lane.entries.slice(0, 3).map((entry, idx) => (
+                  <span key={entry.id} className="muted small">
+                    #{idx + 1} {String(entry.meta.label ?? entry.meta.model ?? entry.meta.tool ?? "petición")}
+                    {entry.waitMs >= 1000 ? ` (${Math.round(entry.waitMs / 1000)} s)` : ""}
+                  </span>
+                ))}
+              </div>
+            ))}
+          </div>
+
+          {canManage && routing && (
+            <div className="f5-routing">
+              <div className="row">
+                <strong className="small">Auditoría de enrutamiento</strong>
+                <span className="muted small">
+                  {routing.stats.total} evento(s) ·{" "}
+                  {Math.round(routing.stats.escalationRate * 100)} % escalado
+                </span>
+              </div>
+              {routing.events.length === 0 && (
+                <div className="muted small">
+                  Todavía no hay eventos en <code>llm_routing_events</code>.
+                </div>
+              )}
+              {routing.events.slice(0, 5).map((ev) => (
+                <div key={ev.id} className="queue-lane small">
+                  <span className={`pill small ${ev.escalated ? "warn" : "ok"}`}>
+                    {ev.escalated ? "escalado" : "local"}
+                  </span>
+                  <span>
+                    {ev.localAttempts} intento(s) · {reasonText(ev.escalationReason)} ·{" "}
+                    <code>{ev.modelUsed}</code>
+                  </span>
+                  <span className="muted small">
+                    {new Date(ev.createdAt).toLocaleString()}
+                  </span>
+                </div>
+              ))}
+            </div>
           )}
         </div>
 

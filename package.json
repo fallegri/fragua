@@ -27,9 +27,10 @@
     "smoke:merge": "tsx scripts/smoke-merge.ts",
     "smoke:roles": "tsx scripts/smoke-roles.ts",
     "smoke:sprint": "tsx scripts/smoke-sprint.ts",
+    "smoke:f5": "tsx scripts/smoke-f5.ts",
     "init": "tsx scripts/init-config.ts",
     "hw": "tsx scripts/hw-check.ts",
-    "check": "npm run typecheck && npm run smoke && npm run smoke:runtime && npm run smoke:helper && npm run smoke:models && npm run smoke:agent && npm run smoke:security && npm run smoke:projects && npm run smoke:claims && npm run smoke:merge && npm run smoke:roles && npm run smoke:sprint && npm run smoke:api"
+    "check": "npm run typecheck && npm run smoke && npm run smoke:runtime && npm run smoke:helper && npm run smoke:models && npm run smoke:agent && npm run smoke:security && npm run smoke:projects && npm run smoke:claims && npm run smoke:merge && npm run smoke:roles && npm run smoke:sprint && npm run smoke:api && npm run smoke:f5"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

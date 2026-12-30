@@ -30,7 +30,92 @@ export interface LocalConfig {
   port?: number;
   ngl?: number;
   context?: number;
+  /** Ranuras `--parallel` de llama-server (F5). Default 1. */
+  parallel?: number;
   helper?: HelperConfig;
+}
+
+/** Comando de verificación determinística del Circuit Breaker (F5). */
+export interface VerifyCommandConfig {
+  name: string;
+  cmd: string;
+  kind?: "lint" | "type" | "test";
+}
+
+export interface VerifyConfig {
+  enabled: boolean;
+  commands: VerifyCommandConfig[];
+  /** Usa `checks` de `fragua.project.json` si no hay comandos explícitos. */
+  useManifestChecks: boolean;
+  timeoutMs: number;
+}
+
+export interface EscalationConfig {
+  /** Ref de modelo frontier para el Circuit Breaker (ej. `openrouter/...`). */
+  model?: string;
+}
+
+/** Límites del semáforo de concurrencia del servidor (F5). */
+export interface ConcurrencyConfig {
+  /** Peticiones simultáneas a proveedores externos (no locales). */
+  external: number;
+  /** Ranuras simultáneas del ayudante en RAM. */
+  helper: number;
+}
+
+export function normalizeParallel(value: unknown, fallback = 1): number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 32
+    ? value
+    : fallback;
+}
+
+export function normalizeVerifyConfig(raw?: Partial<VerifyConfig> | null): VerifyConfig {
+  const commands: VerifyCommandConfig[] = [];
+  if (Array.isArray(raw?.commands)) {
+    for (const item of raw.commands) {
+      if (!item || typeof item !== "object") continue;
+      const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : "";
+      const cmd = typeof item.cmd === "string" && item.cmd.trim() ? item.cmd.trim() : "";
+      if (!name || !cmd) continue;
+      const kind = item.kind === "lint" || item.kind === "type" || item.kind === "test"
+        ? item.kind
+        : undefined;
+      commands.push({ name, cmd, ...(kind ? { kind } : {}) });
+    }
+  }
+  const timeoutMs =
+    typeof raw?.timeoutMs === "number" &&
+    Number.isFinite(raw.timeoutMs) &&
+    raw.timeoutMs >= 1000 &&
+    raw.timeoutMs <= 3_600_000
+      ? Math.floor(raw.timeoutMs)
+      : 120_000;
+  return {
+    enabled: raw?.enabled !== false,
+    commands,
+    useManifestChecks: raw?.useManifestChecks !== false,
+    timeoutMs,
+  };
+}
+
+export function normalizeEscalationConfig(
+  raw?: Partial<EscalationConfig> | null,
+): EscalationConfig {
+  const model = typeof raw?.model === "string" && raw.model.trim() ? raw.model.trim() : undefined;
+  return model ? { model } : {};
+}
+
+export function normalizeConcurrencyConfig(
+  raw?: Partial<ConcurrencyConfig> | null,
+): ConcurrencyConfig {
+  const intIn = (value: unknown, min: number, max: number, fallback: number) =>
+    typeof value === "number" && Number.isInteger(value) && value >= min && value <= max
+      ? value
+      : fallback;
+  return {
+    external: intIn(raw?.external, 1, 64, 4),
+    helper: intIn(raw?.helper, 1, 16, 1),
+  };
 }
 
 export function defaultHelperConfig(): HelperConfig {
@@ -72,6 +157,12 @@ export interface AppConfig {
   host?: string;
   providers: ProviderConfig[];
   local: LocalConfig;
+  /** F5: verificación determinística del Circuit Breaker. */
+  verify: VerifyConfig;
+  /** F5: modelo frontier al que escalar si fallan los 2 intentos locales. */
+  escalation: EscalationConfig;
+  /** F5: semáforo de concurrencia del servidor. */
+  concurrency: ConcurrencyConfig;
 }
 
 /** Lee `FRAGUA_<name>`, con compatibilidad para el antiguo `CODEAI_<name>`. */
@@ -142,7 +233,16 @@ export function defaultConfig(): AppConfig {
         models: ["qwen2.5-coder:7b"],
       },
     ],
-    local: { port: 8123, ngl: 99, context: 8192, helper: defaultHelperConfig() },
+    local: {
+      port: 8123,
+      ngl: 99,
+      context: 8192,
+      parallel: 1,
+      helper: defaultHelperConfig(),
+    },
+    verify: normalizeVerifyConfig(),
+    escalation: normalizeEscalationConfig(),
+    concurrency: normalizeConcurrencyConfig(),
   };
 }
 
@@ -160,8 +260,12 @@ export function loadConfig(): AppConfig {
       local: {
         ...base.local,
         ...rawLocal,
+        parallel: normalizeParallel(rawLocal.parallel ?? base.local.parallel),
         helper: normalizeHelperConfig(rawLocal.helper ?? base.local.helper),
       },
+      verify: normalizeVerifyConfig(raw.verify ?? base.verify),
+      escalation: normalizeEscalationConfig(raw.escalation ?? base.escalation),
+      concurrency: normalizeConcurrencyConfig(raw.concurrency ?? base.concurrency),
       workspace: env("WORKSPACE") || raw.workspace || base.workspace,
       defaultModel: env("MODEL") || raw.defaultModel || base.defaultModel,
     };

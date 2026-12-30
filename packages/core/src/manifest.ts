@@ -29,6 +29,8 @@ export interface ManifestDomain {
 export interface ManifestCheck {
   name: string;
   cmd: string;
+  /** Tipo de verificación para clasificar el fallo del Circuit Breaker (F5). */
+  kind?: "lint" | "type" | "test";
 }
 
 export interface ProjectManifest {
@@ -132,9 +134,17 @@ export function parseManifest(raw: unknown): ProjectManifest {
         return { name: `check-${index + 1}`, cmd };
       }
       if (item && typeof item === "object" && !Array.isArray(item)) {
-        const entry = item as { name?: unknown; cmd?: unknown };
+        const entry = item as { name?: unknown; cmd?: unknown; kind?: unknown };
         if (typeof entry.cmd !== "string" || !entry.cmd.trim()) {
           throw new Error(`checks[${index}].cmd debe ser un comando no vacío`);
+        }
+        if (
+          entry.kind !== undefined &&
+          entry.kind !== "lint" &&
+          entry.kind !== "type" &&
+          entry.kind !== "test"
+        ) {
+          throw new Error(`checks[${index}].kind debe ser lint, type o test`);
         }
         return {
           name:
@@ -142,6 +152,7 @@ export function parseManifest(raw: unknown): ProjectManifest {
               ? entry.name.trim()
               : `check-${index + 1}`,
           cmd: entry.cmd.trim(),
+          ...(entry.kind ? { kind: entry.kind } : {}),
         };
       }
       throw new Error(`checks[${index}] inválido`);

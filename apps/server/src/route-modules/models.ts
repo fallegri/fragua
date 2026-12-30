@@ -1,7 +1,18 @@
 import { availableParallelism } from "node:os";
 import { streamSSE } from "hono/streaming";
-import { homeDir, type HelperConfig, type ModelInfo } from "@fragua/core";
-import { buildReport, detectHardware, readGpuUsage } from "@fragua/runtime";
+import {
+  homeDir,
+  normalizeParallel,
+  type HelperConfig,
+  type ModelInfo,
+} from "@fragua/core";
+import {
+  buildReport,
+  detectHardware,
+  estimateParallelResources,
+  readGpuUsage,
+  validateParallelBudget,
+} from "@fragua/runtime";
 import { browseModels } from "../model-browser.js";
 import type { App, RouteContext } from "./context.js";
 
@@ -22,6 +33,11 @@ export function registerModelRoutes(app: App, ctx: RouteContext): void {
       llamaUpdate: state.llamaUpdate,
       llamaInstall: state.llamaInstall,
       binary: state.runtime.supervisor.resolveBinary() ?? null,
+      local: state.config.local,
+      verify: state.config.verify,
+      escalation: state.config.escalation,
+      concurrency: state.config.concurrency,
+      queue: state.modelQueue.status(),
     }),
   );
 
@@ -50,7 +66,79 @@ export function registerModelRoutes(app: App, ctx: RouteContext): void {
       helperConfig: state.helperConfig(),
       llamaUpdate: state.llamaUpdate,
       llamaInstall: state.llamaInstall,
+      queue: state.modelQueue.status(),
+      concurrency: state.config.concurrency,
     });
+  });
+
+  // --- F5: cola/semáforo y auditoría de enrutamiento -----------------------
+
+  app.get("/api/queue", (c) => c.json({ queue: state.modelQueue.status() }));
+
+  app.get("/api/routing/events", (c) => {
+    const sessionId = c.req.query("sessionId") || null;
+    const projectId = c.req.query("projectId") || null;
+    const user = c.get("user");
+    if (state.team.hasUsers()) {
+      if (sessionId) {
+        if (!ctx.accessibleSession(c, sessionId)) {
+          return c.json({ error: "sesión no encontrada" }, 404);
+        }
+      } else if (projectId) {
+        if (!user || !state.team.getMembership(projectId, user.id)) {
+          return c.json({ error: "sin acceso al proyecto" }, 403);
+        }
+      } else if (!user || (user.serverRole !== "owner" && user.serverRole !== "admin")) {
+        return c.json({ error: "sin permiso" }, 403);
+      }
+    }
+    const rawLimit = Number(c.req.query("limit") ?? 200);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 200;
+    const events = state.team.listRoutingEvents({ sessionId, projectId, limit });
+    const stats = state.team.routingStats({ sessionId, projectId });
+    return c.json({ events, stats });
+  });
+
+  app.get("/api/models/parallel-estimate", async (c) => {
+    const modelId = c.req.query("modelId") || undefined;
+    const model = modelId ? state.runtime.get(modelId) : undefined;
+    if (modelId && !model) {
+      return c.json({ error: `Modelo desconocido: ${modelId}` }, 404);
+    }
+    const parallelRaw = Number(c.req.query("parallel"));
+    const parallel =
+      Number.isFinite(parallelRaw) && parallelRaw >= 1
+        ? Math.floor(parallelRaw)
+        : normalizeParallel(state.config.local.parallel);
+    const contextRaw = Number(c.req.query("context"));
+    const context =
+      Number.isFinite(contextRaw) && contextRaw >= 1
+        ? Math.floor(contextRaw)
+        : model?.context || state.config.local.context || 8192;
+    const sizeBytes =
+      model && (model.sizeBytes || model.mmprojSizeBytes)
+        ? (model.sizeBytes ?? 0) + (model.mmprojSizeBytes ?? 0)
+        : undefined;
+    const estimate = estimateParallelResources({
+      ...(sizeBytes ? { modelSizeBytes: sizeBytes } : {}),
+      context,
+      parallel,
+    });
+    let profile;
+    try {
+      profile = await detectHardware({
+        binaryPath: state.runtime.supervisor.resolveBinary(),
+        home: homeDir(),
+      });
+    } catch (err) {
+      return c.json({
+        estimate,
+        check: null,
+        warning: `no se pudo detectar hardware: ${(err as Error).message}`,
+      });
+    }
+    const check = validateParallelBudget(profile, estimate);
+    return c.json({ estimate, check });
   });
 
   // Navegador de GGUF en el equipo servidor para «Usar un modelo ya descargado».
@@ -232,7 +320,7 @@ export function registerModelRoutes(app: App, ctx: RouteContext): void {
     return c.json({ ok: true });
   });
 
-  app.post("/api/models/:id/load", (c) => {
+  app.post("/api/models/:id/load", async (c) => {
     const denied = requireServer(c, "owner", "admin");
     if (denied) return denied;
     if (state.installing) {
@@ -242,6 +330,40 @@ export function registerModelRoutes(app: App, ctx: RouteContext): void {
       return c.json({ error: "ya hay una carga de modelo en curso" }, 409);
     }
     const id = c.req.param("id");
+    const model = state.runtime.get(id);
+    if (model) {
+      // F5: comprobar presupuesto de VRAM para --parallel antes de cargar.
+      // Los pesos no se duplican, pero cada ranura añade KV/buffers.
+      const parallel = normalizeParallel(state.config.local.parallel);
+      const context = model.context || state.config.local.context || 8192;
+      const sizeBytes =
+        model.sizeBytes || model.mmprojSizeBytes
+          ? (model.sizeBytes ?? 0) + (model.mmprojSizeBytes ?? 0)
+          : undefined;
+      try {
+        const profile = await detectHardware({
+          binaryPath: state.runtime.supervisor.resolveBinary(),
+          home: homeDir(),
+        });
+        const estimate = estimateParallelResources({
+          ...(sizeBytes ? { modelSizeBytes: sizeBytes } : {}),
+          context,
+          parallel,
+        });
+        const check = validateParallelBudget(profile, estimate);
+        if (!check.ok) {
+          return c.json(
+            {
+              error: check.message,
+              check,
+            },
+            409,
+          );
+        }
+      } catch (err) {
+        state.log(`no se pudo validar VRAM para --parallel: ${(err as Error).message}`);
+      }
+    }
     void state.runtime.load(id).catch((err) => state.log(`carga: ${err.message}`));
     return c.json({ started: true }, 202);
   });

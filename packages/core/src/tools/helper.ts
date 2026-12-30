@@ -20,7 +20,18 @@ const SYSTEM =
  * consultar al ayudante cargado en RAM. No es un router ni un fallback: la
  * llamada se ve en el timeline como cualquier otra tool.
  */
-export function createAskHelperTool(getStatus: () => HelperToolStatus): ToolDef {
+export interface AskHelperToolOptions {
+  /**
+   * Toma una ranura del semáforo del ayudante (F5). Devuelve la función para
+   * liberarla. Si se omite, la llamada no pasa por cola.
+   */
+  acquireSlot?: (signal: AbortSignal) => Promise<() => void>;
+}
+
+export function createAskHelperTool(
+  getStatus: () => HelperToolStatus,
+  opts: AskHelperToolOptions = {},
+): ToolDef {
   return {
     name: "ask_helper",
     description:
@@ -65,7 +76,11 @@ export function createAskHelperTool(getStatus: () => HelperToolStatus): ToolDef 
       ctx.signal.addEventListener("abort", onAbort, { once: true });
       if (ctx.signal.aborted) onAbort();
 
+      let releaseSlot: (() => void) | undefined;
       try {
+        if (opts.acquireSlot) {
+          releaseSlot = await opts.acquireSlot(controller.signal);
+        }
         const res = await fetch(`${endpoint}/chat/completions`, {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -101,6 +116,7 @@ export function createAskHelperTool(getStatus: () => HelperToolStatus): ToolDef 
         if (timedOut) throw new Error("El ayudante tardó demasiado (120 s)");
         throw err;
       } finally {
+        releaseSlot?.();
         clearTimeout(timer);
         ctx.signal.removeEventListener("abort", onAbort);
       }

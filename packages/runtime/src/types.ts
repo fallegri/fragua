@@ -47,6 +47,8 @@ export interface RuntimeStatus {
   startedAt?: string;
   context?: number;
   ngl?: number;
+  /** Ranuras `--parallel` con las que se cargó llama-server (F5). */
+  parallel?: number;
   threads?: number;
   error?: string;
   log: string[];
