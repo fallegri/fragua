@@ -4,6 +4,7 @@ export * from "./config.js";
 export * from "./env.js";
 export * from "./provider/index.js";
 export * from "./provider/openai.js";
+export * from "./provider/tool-call-text.js";
 export * from "./provider/anthropic.js";
 export * from "./tools/index.js";
 export * from "./tools/fs.js";

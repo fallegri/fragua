@@ -4,9 +4,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   OpenAIProvider,
+  TextToolCallFilter,
   buildSystemPrompt,
   createTools,
   discoverAgentsInstructions,
+  extractTextToolCalls,
   runAgent,
   type AgentEvent,
   type ChatMessage,
@@ -78,6 +80,131 @@ check("aprobación: rechazo no escribe", !existsSync(outFile));
 const accepted = await scenario("build", () => true);
 check("aprobación: aceptada escribe", existsSync(outFile));
 check("aprobación: contenido", (await readFile(outFile, "utf8")) === "hola");
+
+// --- Tool calls escritas como texto (modelos locales pequeños) -------------
+{
+  const fenced =
+    '```json\n{"name": "write_file", "arguments": {"path": "a.txt", "content": "hola"}}\n```';
+  const filter = new TextToolCallFilter(["write_file"]);
+  let visible = "";
+  for (const ch of fenced) visible += filter.push(ch);
+  const end = filter.finish();
+  visible += end.text;
+  check(
+    "texto: detecta tool call en bloque ```json (streaming por caracteres)",
+    end.calls.length === 1 &&
+      end.calls[0].name === "write_file" &&
+      end.calls[0].args.path === "a.txt" &&
+      visible.trim() === "",
+    JSON.stringify({ visible, calls: end.calls }),
+  );
+
+  const bare =
+    '{\n  "name": "write_file",\n  "arguments": {\n    "path": "b.txt",\n    "content": "x"\n  }\n}';
+  const parsedBare = extractTextToolCalls(bare, ["write_file"]);
+  check(
+    "texto: detecta JSON multilínea suelto",
+    parsedBare.calls.length === 1 &&
+      parsedBare.calls[0].args.content === "x" &&
+      parsedBare.text.trim() === "",
+    JSON.stringify(parsedBare),
+  );
+
+  const tagged =
+    'Voy a crear el archivo.\n<tool_call>\n{"name": "write_file", "arguments": {"path": "c.txt", "content": "y"}}\n</tool_call>';
+  const parsedTagged = extractTextToolCalls(tagged, ["write_file"]);
+  check(
+    "texto: detecta <tool_call> y conserva la prosa",
+    parsedTagged.calls.length === 1 &&
+      parsedTagged.text.includes("Voy a crear") &&
+      !parsedTagged.text.includes("<tool_call>"),
+    JSON.stringify(parsedTagged),
+  );
+
+  const angle = '<{"name": "write_file", "arguments": {"path": "d.txt", "content": "z"}}>';
+  const parsedAngle = extractTextToolCalls(angle, ["write_file"]);
+  check(
+    "texto: detecta <{...}>",
+    parsedAngle.calls.length === 1 && parsedAngle.calls[0].args.path === "d.txt",
+    JSON.stringify(parsedAngle),
+  );
+
+  const func = `<function name="write_file" arguments='{"path":"e.txt","content":"w"}'/>`;
+  const parsedFunc = extractTextToolCalls(func, ["write_file"]);
+  check(
+    "texto: detecta <function name=... arguments=.../>",
+    parsedFunc.calls.length === 1 && parsedFunc.calls[0].args.content === "w",
+    JSON.stringify(parsedFunc),
+  );
+
+  const unknown = '```json\n{"name": "no_existe", "arguments": {}}\n```';
+  const parsedUnknown = extractTextToolCalls(unknown, ["write_file"]);
+  check(
+    "texto: nombre desconocido no se ejecuta y queda como texto",
+    parsedUnknown.calls.length === 0 && parsedUnknown.text.includes("no_existe"),
+    JSON.stringify(parsedUnknown),
+  );
+
+  const python = '```python\nprint("hola")\n```';
+  const parsedPython = extractTextToolCalls(python, ["write_file"]);
+  check(
+    "texto: bloque de código normal se conserva intacto",
+    parsedPython.calls.length === 0 && parsedPython.text === python,
+    JSON.stringify(parsedPython),
+  );
+}
+
+// --- OpenAIProvider local: tool call en texto se traduce a tool_call --------
+{
+  const PORT2 = 8900;
+  const textMock = await startMockLlm(PORT2, {
+    decide: (_payload, index) =>
+      index === 0
+        ? {
+            text: '```json\n{"name": "write_file", "arguments": {"path": "fallback.txt", "content": "desde texto"}}\n```',
+          }
+        : { text: "Listo." },
+  });
+  const fallbackFile = path.join(workspace, "fallback.txt");
+  await rm(fallbackFile, { force: true });
+  const messages: ChatMessage[] = [{ role: "user", text: "crea fallback.txt" }];
+  const events: AgentEvent[] = [];
+  const text = await runAgent({
+    provider: new OpenAIProvider("mock-local", `http://127.0.0.1:${PORT2}/v1`, "test"),
+    model: "mock-local-1",
+    system: "test",
+    messages,
+    tools,
+    ctx: {
+      workspace,
+      mode: "build",
+      autoApprove: true,
+      signal: new AbortController().signal,
+      onEvent: (e) => events.push(e),
+      approve: async () => true,
+    },
+  });
+  check(
+    "openai local: tool call en texto se ejecuta",
+    existsSync(fallbackFile) &&
+      (await readFile(fallbackFile, "utf8")) === "desde texto" &&
+      events.some(
+        (e) => e.type === "tool_end" && !e.isError && e.call.name === "write_file",
+      ),
+    JSON.stringify(events.map((e) => e.type)),
+  );
+  check(
+    "openai local: el JSON de la llamada no se muestra como texto",
+    !events.some(
+      (e) =>
+        e.type === "text" &&
+        (e.delta.includes("write_file") || e.delta.includes("```")),
+    ) && text.includes("Listo"),
+    text,
+  );
+  await rm(fallbackFile, { force: true });
+  textMock.close();
+}
 
 // --- F4: instrucciones AGENTS.md (global → proyecto → subdirectorios) ------
 {

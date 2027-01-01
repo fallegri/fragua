@@ -6,6 +6,7 @@ import type {
   Usage,
 } from "../types.js";
 import { parseToolArgs, sseLines } from "./sse.js";
+import { TextToolCallFilter } from "./tool-call-text.js";
 import {
   attachmentImagePaths,
   readAttachmentImages,
@@ -19,11 +20,19 @@ interface OpenAIToolCallDelta {
 }
 
 export class OpenAIProvider implements Provider {
+  private readonly parseTextToolCalls: boolean;
+
   constructor(
     public readonly id: string,
     private readonly baseURL: string,
     private readonly apiKey?: string,
-  ) {}
+    opts: { parseTextToolCalls?: boolean } = {},
+  ) {
+    // Los modelos locales pequeños suelen escribir la llamada como texto
+    // (` ```json {"name": …}``` `, `<tool_call>…`). En endpoints remotos
+    // confiamos solo en `tool_calls` nativo para no ejecutar ejemplos.
+    this.parseTextToolCalls = opts.parseTextToolCalls ?? isLoopbackUrl(baseURL);
+  }
 
   private headers(): Record<string, string> {
     const h: Record<string, string> = { "content-type": "application/json" };
@@ -81,6 +90,10 @@ export class OpenAIProvider implements Provider {
     }
 
     const acc = new Map<number, { id?: string; name: string; args: string }>();
+    const textFilter =
+      this.parseTextToolCalls && req.tools.length
+        ? new TextToolCallFilter(req.tools.map((t) => t.name))
+        : null;
     let usage: Usage | undefined;
 
     for await (const line of sseLines(res.body)) {
@@ -104,7 +117,12 @@ export class OpenAIProvider implements Provider {
       if (choice) {
         const delta = choice.delta ?? {};
         if (typeof delta.content === "string" && delta.content.length) {
-          yield { type: "text", text: delta.content };
+          if (textFilter) {
+            const safe = textFilter.push(delta.content);
+            if (safe) yield { type: "text", text: safe };
+          } else {
+            yield { type: "text", text: delta.content };
+          }
         }
         if (typeof delta.reasoning_content === "string" && delta.reasoning_content.length) {
           // Local reasoning models: surface as text so the user sees progress.
@@ -127,8 +145,13 @@ export class OpenAIProvider implements Provider {
       }
     }
 
+    const extracted = textFilter?.finish();
+    if (extracted?.text) yield { type: "text", text: extracted.text };
+
+    let nativeCalls = 0;
     for (const [idx, cur] of acc) {
       if (!cur.name) continue;
+      nativeCalls++;
       yield {
         type: "tool_call",
         call: {
@@ -138,7 +161,36 @@ export class OpenAIProvider implements Provider {
         },
       };
     }
+    if (!nativeCalls && extracted?.calls.length) {
+      // El agente aplica permisos/modo igual que con una llamada nativa.
+      for (let idx = 0; idx < extracted.calls.length; idx++) {
+        const call = extracted.calls[idx];
+        yield {
+          type: "tool_call",
+          call: {
+            id: `call_text_${idx}`,
+            name: call.name,
+            args: call.args,
+          },
+        };
+      }
+    }
     yield { type: "done", usage };
+  }
+}
+
+function isLoopbackUrl(url: string): boolean {
+  try {
+    const host = new URL(url).hostname;
+    return (
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "0.0.0.0" ||
+      host === "::1" ||
+      host === "[::1]"
+    );
+  } catch {
+    return false;
   }
 }
 
