@@ -141,7 +141,20 @@ export class TextToolCallFilter {
     if (!calls) return { kind: "reject" };
 
     let afterJson = end;
-    while (afterJson < s.length && /\s/.test(s[afterJson])) afterJson++;
+    while (afterJson < s.length) {
+      const ch = s[afterJson];
+      if (/\s/.test(ch)) {
+        afterJson++;
+        continue;
+      }
+      // Algunos modelos cierran el objeto con una llave extra (`}}}`) antes
+      // del fence; se ignora para no dejar basura en el chat.
+      if (ch === "}") {
+        afterJson++;
+        continue;
+      }
+      break;
+    }
     const closing = s.slice(afterJson);
     if (closing.startsWith("```")) {
       return { kind: "call", consumed: afterJson + 3, calls };

@@ -12,7 +12,10 @@ export function buildSystemPrompt(opts: {
     opts.mode === "plan"
       ? `Modo PLAN (solo lectura). Puedes leer y buscar, pero NO puedes escribir archivos ni ejecutar comandos.
 Propón un plan concreto y espera a que el usuario cambie a modo build.`
-      : `Modo BUILD. Puedes modificar archivos y ejecutar comandos; cada acción sensible requiere aprobación del usuario.`;
+      : `Modo BUILD. Puedes modificar archivos y ejecutar comandos; cada acción sensible requiere aprobación del usuario.
+- Para crear o modificar archivos usa SIEMPRE las herramientas write_file o edit_file; nunca pegues el código completo en el chat como sustituto del archivo.
+- Si el usuario pide una página web, app, script o archivo, créalo con las herramientas y luego resume brevemente.
+- No pidas permiso en texto ni muestres el JSON de la llamada: invoca la herramienta directamente; Fragua se encarga de pedir la aprobación.`;
 
   const agents = opts.agents ?? loadAgentsPrompt(opts.workspace);
   const agentsBlock = agents

@@ -83,6 +83,8 @@ export interface StreamRequest {
   temperature?: number;
   maxTokens?: number;
   signal: AbortSignal;
+  /** Modo de la sesión: en `build` se permite escribir archivos. */
+  mode?: Mode;
   /** Raíz para resolver las rutas de los adjuntos (imágenes). */
   workspace?: string;
   /** Si el modelo acepta imágenes; si no, se omiten y se usa el texto. */

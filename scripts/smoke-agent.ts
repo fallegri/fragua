@@ -137,6 +137,16 @@ check("aprobación: contenido", (await readFile(outFile, "utf8")) === "hola");
     JSON.stringify(parsedFunc),
   );
 
+  const stray = '```json\n{"name": "write_file", "arguments": {"path": "f.txt", "content": "x"}}}\n```\nListo.';
+  const parsedStray = extractTextToolCalls(stray, ["write_file"]);
+  check(
+    "texto: bloque ```json con llave extra no deja restos",
+    parsedStray.calls.length === 1 &&
+      parsedStray.calls[0].args.path === "f.txt" &&
+      parsedStray.text.trim() === "Listo.",
+    JSON.stringify(parsedStray),
+  );
+
   const unknown = '```json\n{"name": "no_existe", "arguments": {}}\n```';
   const parsedUnknown = extractTextToolCalls(unknown, ["write_file"]);
   check(
@@ -157,7 +167,9 @@ check("aprobación: contenido", (await readFile(outFile, "utf8")) === "hola");
 // --- OpenAIProvider local: tool call en texto se traduce a tool_call --------
 {
   const PORT2 = 8900;
+  const captured: { role?: string; content?: unknown }[][] = [];
   const textMock = await startMockLlm(PORT2, {
+    onRequest: (payload) => captured.push(payload.messages ?? []),
     decide: (_payload, index) =>
       index === 0
         ? {
@@ -170,7 +182,9 @@ check("aprobación: contenido", (await readFile(outFile, "utf8")) === "hola");
   const messages: ChatMessage[] = [{ role: "user", text: "crea fallback.txt" }];
   const events: AgentEvent[] = [];
   const text = await runAgent({
-    provider: new OpenAIProvider("mock-local", `http://127.0.0.1:${PORT2}/v1`, "test"),
+    provider: new OpenAIProvider("mock-local", `http://127.0.0.1:${PORT2}/v1`, "test", {
+      toolUseHint: true,
+    }),
     model: "mock-local-1",
     system: "test",
     messages,
@@ -201,6 +215,25 @@ check("aprobación: contenido", (await readFile(outFile, "utf8")) === "hola");
         (e.delta.includes("write_file") || e.delta.includes("```")),
     ) && text.includes("Listo"),
     text,
+  );
+  const firstReq = captured[0] ?? [];
+  const firstLast = firstReq[firstReq.length - 1];
+  const firstText = typeof firstLast?.content === "string" ? firstLast.content : "";
+  check(
+    "openai local: recordatorio de herramientas en build sobre el turno del usuario",
+    firstLast?.role === "user" &&
+      firstText.includes("IMPORTANTE") &&
+      firstText.includes("write_file") &&
+      firstText.includes("crea fallback.txt"),
+    firstText.slice(-120),
+  );
+  const secondReq = captured[1] ?? [];
+  const secondHasHint = secondReq.some(
+    (m) => typeof m.content === "string" && m.content.includes("IMPORTANTE"),
+  );
+  check(
+    "openai local: no repite el recordatorio tras el resultado de la herramienta",
+    secondReq.length > 0 && !secondHasHint,
   );
   await rm(fallbackFile, { force: true });
   textMock.close();

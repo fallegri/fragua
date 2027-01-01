@@ -88,6 +88,7 @@ export async function runAgent(opts: RunOptions): Promise<string> {
       tools,
       signal: ctx.signal,
       temperature: opts.temperature,
+      mode: ctx.mode,
       workspace: ctx.workspace,
       vision: opts.vision,
     })) {

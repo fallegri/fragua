@@ -21,17 +21,21 @@ interface OpenAIToolCallDelta {
 
 export class OpenAIProvider implements Provider {
   private readonly parseTextToolCalls: boolean;
+  private readonly toolUseHint: boolean;
 
   constructor(
     public readonly id: string,
     private readonly baseURL: string,
     private readonly apiKey?: string,
-    opts: { parseTextToolCalls?: boolean } = {},
+    opts: { parseTextToolCalls?: boolean; toolUseHint?: boolean } = {},
   ) {
     // Los modelos locales pequeños suelen escribir la llamada como texto
     // (` ```json {"name": …}``` `, `<tool_call>…`). En endpoints remotos
     // confiamos solo en `tool_calls` nativo para no ejecutar ejemplos.
     this.parseTextToolCalls = opts.parseTextToolCalls ?? isLoopbackUrl(baseURL);
+    // En build, un recordatorio al final del último mensaje del usuario ayuda
+    // a que modelos locales pequeños invoquen write_file en vez de pegar código.
+    this.toolUseHint = opts.toolUseHint ?? false;
   }
 
   private headers(): Record<string, string> {
@@ -42,6 +46,10 @@ export class OpenAIProvider implements Provider {
 
   async *stream(model: string, req: StreamRequest): AsyncIterable<StreamChunk> {
     const url = `${this.baseURL.replace(/\/+$/, "")}/chat/completions`;
+    const buildTools =
+      req.mode === "build" &&
+      this.toolUseHint &&
+      req.tools.some((t) => t.name === "write_file" || t.name === "edit_file");
     const body: Record<string, unknown> = {
       model,
       stream: true,
@@ -50,6 +58,7 @@ export class OpenAIProvider implements Provider {
         req.messages,
         req.workspace,
         req.vision === true,
+        buildTools,
       ),
     };
     if (req.tools.length) {
@@ -214,11 +223,17 @@ function describeHttpError(
   return `${provider}: HTTP ${status} ${statusText} — ${detail.slice(0, 600)}`;
 }
 
+const BUILD_TOOL_HINT =
+  "IMPORTANTE: No escribas bloques de código ni HTML en tu respuesta. " +
+  "Tu siguiente mensaje debe ser únicamente la llamada a write_file con el contenido completo del archivo " +
+  "(o edit_file para cambios). Después de que la herramienta se ejecute, resume el resultado.";
+
 async function toOpenAIMessages(
   system: string,
   messages: ChatMessage[],
   workspace?: string,
   vision = false,
+  buildToolHint = false,
 ): Promise<Record<string, unknown>[]> {
   const out: Record<string, unknown>[] = [];
   if (system) out.push({ role: "system", content: system });
@@ -262,6 +277,23 @@ async function toOpenAIMessages(
     } else {
       for (const r of m.results) {
         out.push({ role: "tool", tool_call_id: r.id, content: r.content });
+      }
+    }
+  }
+  // Refuerzo para modelos locales en modo BUILD: solo cuando el último
+  // mensaje es del usuario (no tras resultados de herramientas, donde toca
+  // resumir), para que invoque write_file en lugar de pegar el código.
+  const lastInput = messages[messages.length - 1];
+  if (buildToolHint && lastInput?.role === "user" && out.length) {
+    const last = out[out.length - 1];
+    if (last?.role === "user") {
+      if (typeof last.content === "string") {
+        last.content = last.content ? `${last.content}\n\n${BUILD_TOOL_HINT}` : BUILD_TOOL_HINT;
+      } else if (Array.isArray(last.content)) {
+        const parts = last.content as Record<string, unknown>[];
+        const textPart = parts.find((p) => p.type === "text" && typeof p.text === "string");
+        if (textPart) textPart.text = `${String(textPart.text)}\n\n${BUILD_TOOL_HINT}`;
+        else parts.push({ type: "text", text: BUILD_TOOL_HINT });
       }
     }
   }

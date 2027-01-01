@@ -236,7 +236,7 @@ export class AppState {
     if (status.state === "ready" && url && status.modelId) {
       const model = this.runtime.get(status.modelId);
       this.registry.add(
-        new OpenAIProvider("local", url, "local"),
+        new OpenAIProvider("local", url, "local", { toolUseHint: true }),
         [status.modelId],
         { local: true, vision: model?.vision === true },
       );
