@@ -55,8 +55,20 @@ export interface LlamaLoadOptions {
   port?: number;
 }
 
+/** Contexto efectivo de carga: override explícito > configurado > del modelo > 8192. */
+export function resolveLoadContext(opts: {
+  requested?: number;
+  configured?: number;
+  model?: number;
+}): number {
+  return opts.requested || opts.configured || opts.model || 8192;
+}
+
 /** Args for llama-server; separated so they can be tested without a binary. */
 export function buildLlamaArgs(opts: LlamaArgsOptions): string[] {
+  const hasParallel =
+    opts.parallel !== undefined && Number.isFinite(opts.parallel) && opts.parallel >= 1;
+  const parallel = hasParallel ? Math.floor(opts.parallel!) : 1;
   const args = [
     "--model",
     opts.model,
@@ -65,17 +77,15 @@ export function buildLlamaArgs(opts: LlamaArgsOptions): string[] {
     "--port",
     String(opts.port),
     "--jinja",
+    // llama.cpp reparte `--ctx-size` entre las ranuras de `--parallel`; aquí
+    // `opts.context` es el contexto por ranura, así que se multiplica.
     "--ctx-size",
-    String(opts.context),
+    String(opts.context * parallel),
   ];
   if (opts.mmproj) args.push("--mmproj", opts.mmproj);
   args.push("-ngl", String(opts.ngl));
-  if (
-    opts.parallel !== undefined &&
-    Number.isFinite(opts.parallel) &&
-    opts.parallel >= 1
-  ) {
-    args.push("--parallel", String(Math.floor(opts.parallel)));
+  if (hasParallel) {
+    args.push("--parallel", String(parallel));
   }
   if (opts.threads !== undefined && Number.isFinite(opts.threads) && opts.threads > 0) {
     args.push("--threads", String(opts.threads));
@@ -154,7 +164,11 @@ export class LlamaSupervisor {
       );
     }
 
-    const context = loadOpts.context || model.context || this.defaultContext || 8192;
+    const context = resolveLoadContext({
+      requested: loadOpts.context,
+      configured: this.defaultContext,
+      model: model.context,
+    });
     const ngl = loadOpts.ngl ?? this.opts.ngl ?? 99;
     const rawParallel = loadOpts.parallel ?? this.defaultParallel ?? 1;
     const parallel =

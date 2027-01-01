@@ -11,6 +11,7 @@ import {
   detectHardware,
   estimateParallelResources,
   readGpuUsage,
+  resolveLoadContext,
   validateParallelBudget,
 } from "@fragua/runtime";
 import { browseModels } from "../model-browser.js";
@@ -114,7 +115,10 @@ export function registerModelRoutes(app: App, ctx: RouteContext): void {
     const context =
       Number.isFinite(contextRaw) && contextRaw >= 1
         ? Math.floor(contextRaw)
-        : model?.context || state.config.local.context || 8192;
+        : resolveLoadContext({
+            configured: state.config.local.context,
+            model: model?.context,
+          });
     const sizeBytes =
       model && (model.sizeBytes || model.mmprojSizeBytes)
         ? (model.sizeBytes ?? 0) + (model.mmprojSizeBytes ?? 0)
@@ -335,7 +339,10 @@ export function registerModelRoutes(app: App, ctx: RouteContext): void {
       // F5: comprobar presupuesto de VRAM para --parallel antes de cargar.
       // Los pesos no se duplican, pero cada ranura añade KV/buffers.
       const parallel = normalizeParallel(state.config.local.parallel);
-      const context = model.context || state.config.local.context || 8192;
+      const context = resolveLoadContext({
+        configured: state.config.local.context,
+        model: model.context,
+      });
       const sizeBytes =
         model.sizeBytes || model.mmprojSizeBytes
           ? (model.sizeBytes ?? 0) + (model.mmprojSizeBytes ?? 0)

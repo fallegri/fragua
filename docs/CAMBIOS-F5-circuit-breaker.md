@@ -130,6 +130,10 @@ valores ausentes se normalizan a defaults (`verify` activo con lista vacía,
 - El supervisor acepta `parallel`, emite `--parallel <n>` en
   `buildLlamaArgs` cuando `n >= 1`, y expone `setParallel`/`setContext` para
   aplicar cambios en la próxima carga. `RuntimeStatus` incluye `parallel`.
+  `local.context` tiene prioridad sobre el contexto del modelo al cargar y
+  validar (`resolveLoadContext`), y `buildLlamaArgs` multiplica `--ctx-size`
+  por `--parallel` porque llama.cpp reparte el contexto total entre ranuras:
+  así cada ranura recibe el contexto configurado.
 - `estimateParallelResources` calcula pesos (sin duplicar), KV por ranura y
   total; `validateParallelBudget` compara contra el presupuesto de VRAM del
   hardware (`bestGpu`/`vramBudgetBytes`) y explica el exceso.
@@ -213,6 +217,7 @@ valores ausentes se normalizan a defaults (`verify` activo con lista vacía,
 | 2026-12-29 | Integración server/SSE y `PATCH /api/config` F5 | `smoke:f5` (APIs, permisos, cancelación) |
 | 2026-12-29 | UI F5 (eventos, cola, tarjeta de configuración y auditoría) | `build:web` |
 | 2026-12-29 | Documentación F5 y README actualizados | `npm.cmd run check` y `npm.cmd run build:web` en verde |
+| 2027-01-01 | `local.context` efectivo al cargar/validar y `--ctx-size` por ranura con `--parallel` | `npm.cmd run check` (incluye smoke F5) y `build:web` en verde; carga real `--parallel 2 --ctx-size 7680` por ranura |
 
 ### Verificación de cierre (F5)
 

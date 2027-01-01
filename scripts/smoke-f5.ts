@@ -12,6 +12,7 @@ import {
 import {
   buildLlamaArgs,
   estimateParallelResources,
+  resolveLoadContext,
   validateParallelBudget,
 } from "@fragua/runtime";
 import { startMockLlm, type MockLlmDecision, type MockLlmPayload } from "./mock-llm.js";
@@ -167,6 +168,13 @@ async function waitFor(
       args3[args3.indexOf("--parallel") + 1] === "3",
     args3.join(" "),
   );
+  const args2Ctx = buildLlamaArgs({ model: "m.gguf", context: 7680, parallel: 2 });
+  check(
+    "runtime: buildLlamaArgs multiplica ctx-size por ranura",
+    args2Ctx[args2Ctx.indexOf("--ctx-size") + 1] === "15360" &&
+      args2Ctx[args2Ctx.indexOf("--parallel") + 1] === "2",
+    args2Ctx.join(" "),
+  );
   const e1 = estimateParallelResources({ modelSizeBytes: 4 * 1024 ** 3, context: 8192, parallel: 1 });
   const e4 = estimateParallelResources({ modelSizeBytes: 4 * 1024 ** 3, context: 8192, parallel: 4 });
   check(
@@ -176,6 +184,13 @@ async function waitFor(
       e4.kvTotalBytes === e1.kvPerSlotBytes * 4 &&
       e4.totalBytes > e1.totalBytes,
     `${e1.totalBytes} -> ${e4.totalBytes}`,
+  );
+  check(
+    "runtime: contexto configurado manda sobre el del modelo",
+    resolveLoadContext({ requested: 4096, configured: 8192, model: 16384 }) === 4096 &&
+      resolveLoadContext({ configured: 7680, model: 8192 }) === 7680 &&
+      resolveLoadContext({ model: 16384 }) === 16384 &&
+      resolveLoadContext({}) === 8192,
   );
   const over = validateParallelBudget(
     {
